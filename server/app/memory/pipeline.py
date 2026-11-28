@@ -10,6 +10,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.auth.keys import Principal
+from app.config import get_settings
 from app.errors import InvalidRequestError, TooLargeError
 from app.memory.policy import (
     SOURCE_TRUST,
@@ -33,7 +34,7 @@ from app.memory.schemas import (
 from app.models import Memory, MemoryEvent, RawInput
 from app.providers.base import ExtractedFact, ExtractionFailedError, FactKind, LLMProvider
 
-SUPERSESSION_MAX_COSINE_DISTANCE = 0.200001
+SUPERSESSION_DISTANCE_TOLERANCE = 1e-6
 SUPERSESSION_CANDIDATE_LIMIT = 5
 _BLANK_LINE_SPLIT_RE = re.compile(r"\r?\n\s*\r?\n")
 
@@ -127,8 +128,15 @@ def find_supersession_candidates(
     embedding: list[float],
     *,
     exclude_memory_id: uuid.UUID | None = None,
+    similarity_threshold: float | None = None,
 ) -> list[Memory]:
-    """Rule S1 & T11: Return up to 5 active same-user/container memories with cosine sim >= 0.80."""
+    """Rule S1 & T11: Return up to 5 active same-user/container memories meeting S1 threshold."""
+    threshold = (
+        similarity_threshold
+        if similarity_threshold is not None
+        else get_settings().S1_SIMILARITY_THRESHOLD
+    )
+    max_cosine_distance = max(0.0, (1.0 - threshold) + SUPERSESSION_DISTANCE_TOLERANCE)
     distance = Memory.embedding.cosine_distance(embedding)
     stmt = (
         select(Memory)
@@ -136,7 +144,7 @@ def find_supersession_candidates(
             Memory.user_id == user_id,
             Memory.container_tag == container_tag,
             Memory.status == "active",
-            distance <= SUPERSESSION_MAX_COSINE_DISTANCE,
+            distance <= max_cosine_distance,
         )
         .order_by(distance.asc())
         .limit(SUPERSESSION_CANDIDATE_LIMIT)

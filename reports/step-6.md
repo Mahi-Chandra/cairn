@@ -96,7 +96,7 @@ mcp v2.3.0
 
 ## 4. Client Config Snippets
 
-Start the Cairn server locally (`uvicorn app.main:app --host 127.0.0.1 --port 8000`) and mint a dev key with `cd server && uv run python -m scripts.create_key --email you@example.com`.
+Start the Cairn server locally (`uvicorn app.main:app --host 127.0.0.1 --port 8787`) and mint a dev key with `cd server && uv run python -m scripts.create_key --email you@example.com`. Note: these Cursor and Claude Desktop snippets have not been tested against live Cursor or Claude Desktop applications.
 
 ### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
 
@@ -104,9 +104,9 @@ Start the Cairn server locally (`uvicorn app.main:app --host 127.0.0.1 --port 80
 {
   "mcpServers": {
     "cairn": {
-      "url": "http://127.0.0.1:8000/mcp",
+      "url": "http://127.0.0.1:8787/mcp",
       "headers": {
-        "Authorization": "Bearer cairn_your_api_key_here"
+        "Authorization": "Bearer ck_your_api_key_here"
       }
     }
   }
@@ -123,12 +123,12 @@ Start the Cairn server locally (`uvicorn app.main:app --host 127.0.0.1 --port 80
       "args": [
         "-y",
         "mcp-remote",
-        "http://127.0.0.1:8000/mcp",
+        "http://127.0.0.1:8787/mcp",
         "--header",
         "Authorization: Bearer ${CAIRN_API_KEY}"
       ],
       "env": {
-        "CAIRN_API_KEY": "cairn_your_api_key_here"
+        "CAIRN_API_KEY": "ck_your_api_key_here"
       }
     }
   }

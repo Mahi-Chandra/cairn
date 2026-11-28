@@ -25,10 +25,13 @@ def resolve_authorization_header(headers: Mapping[str, str] | None) -> str | Non
 
 @contextmanager
 def mcp_tool_session(headers: Mapping[str, str] | None) -> Iterator[tuple[Session, Principal]]:
-    """Open a fresh sync DB session, authenticate Bearer headers, and manage rollback/close."""
+    """Open a fresh sync DB session, authenticate Bearer headers, and release auth tx before work."""
     db = get_session_factory()()
     try:
         principal = authenticate_api_key(db, resolve_authorization_header(headers))
+        # End the read-only auth transaction so no DB connection stays checked out during LLM/embed calls.
+        if db.in_transaction():
+            db.rollback()
         yield db, principal
     except Exception:
         db.rollback()

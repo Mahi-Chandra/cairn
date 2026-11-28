@@ -28,6 +28,13 @@ class Settings(BaseSettings):
     EXTRACT_MODEL: str = "llama3.2"
     KEY_PREFIX: str = "ck"
     PRODUCT_NAME: str = "Cairn"
+    S1_SIMILARITY_THRESHOLD: float = Field(default=0.80, ge=0.0, le=1.0)
+    MCP_ALLOWED_HOSTS: list[str] = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    MCP_ALLOWED_ORIGINS: list[str] = [
+        "http://127.0.0.1:*",
+        "http://localhost:*",
+        "http://[::1]:*",
+    ]
 
     @model_validator(mode="after")
     def reject_placeholder_secret_in_prod(self) -> Self:

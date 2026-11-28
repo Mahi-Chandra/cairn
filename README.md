@@ -7,3 +7,56 @@ Local, inspectable long-term memory layer for AI assistants.
 - **PostgreSQL 16** with **pgvector >= 0.8.0** (required for `hnsw.iterative_scan` on filtered multi-user vector search; `docker-compose.yml` uses `pgvector/pgvector:pg16`, which ships pgvector 0.8.7). Startup fails if the installed `vector` extension is missing or older than `0.8.0`.
 - **Python 3.12** managed with `uv`.
 - **Ollama** (or `LLM_PROVIDER=fake` for offline development and tests).
+
+## MCP Client Configuration (Unverified Against Live Clients)
+
+Start Cairn on the default port (`8787`, matching `BASE_URL=http://localhost:8787` in `.env.example`):
+
+```bash
+cd server && uv run uvicorn app.main:app --host 127.0.0.1 --port 8787
+```
+
+Create a dev API key (defaults to `--max-trust medium`; keys use the `ck_` prefix):
+
+```bash
+cd server && uv run python -m scripts.create_key --email you@example.com
+```
+
+> **Note:** The Cursor and Claude Desktop configuration snippets below have not been tested against live Cursor or Claude Desktop client apps. Cairn's `/mcp` endpoint is tested end-to-end against `uvicorn` using the official Python `mcp` client SDK.
+
+### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+
+```json
+{
+  "mcpServers": {
+    "cairn": {
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": {
+        "Authorization": "Bearer ck_your_api_key_here"
+      }
+    }
+  }
+}
+```
+
+### Claude Desktop (`claude_desktop_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "cairn": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "http://127.0.0.1:8787/mcp",
+        "--header",
+        "Authorization: Bearer ${CAIRN_API_KEY}"
+      ],
+      "env": {
+        "CAIRN_API_KEY": "ck_your_api_key_here"
+      }
+    }
+  }
+}
+```
