@@ -4,7 +4,7 @@ import json
 import logging
 import math
 import traceback
-from typing import Any
+from typing import Any, Self
 
 import httpx
 import pytest
@@ -12,6 +12,7 @@ import respx
 from fastapi.testclient import TestClient
 
 from app.config import EXPECTED_EMBED_DIM, Settings
+from app.db import parse_pgvector_version, verify_pgvector_version
 from app.main import create_app
 from app.providers.base import (
     ExtractedFact,
@@ -606,3 +607,48 @@ def test_get_provider_selects_from_settings() -> None:
         assert ollama_provider.embed_dim == EXPECTED_EMBED_DIM
     finally:
         ollama_provider.close()
+
+
+def test_verify_pgvector_version_enforces_minimum_0_8_0(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Startup fails cleanly when pgvector is missing or older than 0.8.0."""
+    assert parse_pgvector_version("0.8.7")[:3] >= (0, 8, 0)
+    assert parse_pgvector_version("0.7.4")[:3] < (0, 8, 0)
+
+    class _ScalarResult:
+        def __init__(self, value: str | None) -> None:
+            self._value = value
+
+        def scalar_one_or_none(self) -> str | None:
+            return self._value
+
+    class _FakeConn:
+        def __init__(self, value: str | None) -> None:
+            self._value = value
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, _stmt: object) -> _ScalarResult:
+            return _ScalarResult(self._value)
+
+    class _FakeEngine:
+        def __init__(self, value: str | None) -> None:
+            self._value = value
+
+        def connect(self) -> _FakeConn:
+            return _FakeConn(self._value)
+
+    assert verify_pgvector_version(_FakeEngine("0.8.7")) == "0.8.7"  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="not installed"):
+        verify_pgvector_version(_FakeEngine(None))  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="older than required 0.8.0"):
+        verify_pgvector_version(_FakeEngine("0.7.4"))  # type: ignore[arg-type]
+
+    monkeypatch.setattr("app.main.get_engine", lambda: _FakeEngine("0.7.4"))
+    with pytest.raises(RuntimeError, match="older than required 0.8.0"), TestClient(create_app()):
+        pass

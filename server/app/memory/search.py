@@ -3,16 +3,17 @@
 import math
 import uuid
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import cast
 
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from app.errors import InvalidRequestError
+from app.errors import InvalidRequestError, TooLargeError
 from app.memory.policy import MemoryStatus, SourceType, TrustLevel
 from app.memory.schemas import (
     CONTAINER_TAG_RE,
     DEFAULT_SEARCH_LIMIT,
+    MAX_QUERY_CHARS,
     MAX_SEARCH_LIMIT,
     SearchMemoryItem,
     SearchResult,
@@ -20,7 +21,6 @@ from app.memory.schemas import (
 )
 from app.models import Memory
 from app.providers.base import ExtractionFailedError, FactKind, LLMProvider
-from app.providers.ollama import OllamaProvider
 
 RRF_K = 60
 CANDIDATE_POOL_SIZE = 50
@@ -32,28 +32,13 @@ TRUST_WEIGHTS: dict[TrustLevel, float] = {
     "low": 0.6,
 }
 
-_NOMIC_TASK_PREFIXES: tuple[str, ...] = ("search_document: ", "search_query: ")
-
-
-def prepare_embed_texts(
-    texts: list[str],
-    *,
-    task: Literal["search_document", "search_query"],
-    provider: LLMProvider,
-) -> list[str]:
-    """Apply nomic-embed-text task prefixes only for OllamaProvider using nomic-embed-text."""
-    if isinstance(provider, OllamaProvider) and "nomic-embed-text" in provider.embed_model:
-        prefix = f"{task}: "
-        return [
-            item if item.startswith(_NOMIC_TASK_PREFIXES) else f"{prefix}{item}" for item in texts
-        ]
-    return texts
-
 
 def _validate_search_inputs(q: str, container_tag: str, limit: int) -> None:
     """Validate search inputs without echoing query text (Rule T10)."""
     if not q or not q.strip():
         raise InvalidRequestError("q must not be empty or whitespace only.")
+    if len(q) > MAX_QUERY_CHARS:
+        raise TooLargeError(f"Query exceeds the {MAX_QUERY_CHARS}-character limit.")
     if CONTAINER_TAG_RE.fullmatch(container_tag) is None:
         raise InvalidRequestError("Invalid container_tag.")
     if isinstance(limit, bool) or limit < 1 or limit > MAX_SEARCH_LIMIT:
@@ -85,8 +70,7 @@ def search_memories(
         ("active", "quarantined") if include_unverified else ("active",)
     )
 
-    embed_inputs = prepare_embed_texts([q], task="search_query", provider=provider)
-    embeddings = provider.embed(embed_inputs)
+    embeddings = provider.embed([q], task="search_query")
     if not embeddings:
         raise ExtractionFailedError("Embedding provider returned no vectors.")
     query_vec = embeddings[0]
@@ -95,6 +79,8 @@ def search_memories(
     # dominate global nearest neighbors (Rule T11).
     db.execute(text("SET LOCAL hnsw.iterative_scan = strict_order"))
 
+    # Keep ORDER BY strictly on cosine distance so PostgreSQL selects the HNSW index;
+    # deterministic tie-breaking by Memory.id is applied in Python during RRF merge.
     vector_stmt = (
         select(Memory)
         .where(
@@ -102,7 +88,7 @@ def search_memories(
             Memory.container_tag == container_tag,
             Memory.status.in_(allowed_statuses),
         )
-        .order_by(Memory.embedding.cosine_distance(query_vec).asc(), Memory.id.asc())
+        .order_by(Memory.embedding.cosine_distance(query_vec).asc())
         .limit(CANDIDATE_POOL_SIZE)
     )
     vector_candidates = list(db.execute(vector_stmt).scalars().all())

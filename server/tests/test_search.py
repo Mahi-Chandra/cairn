@@ -10,18 +10,31 @@ from typing import cast
 import httpx
 import pytest
 import respx
-from sqlalchemy import text
+from pydantic import ValidationError
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.auth.keys import Principal, create_api_key
 from app.config import EXPECTED_EMBED_DIM
-from app.errors import InvalidRequestError
+from app.errors import InvalidRequestError, TooLargeError
 from app.memory.policy import KeyKind, MemoryStatus, SourceType, TrustLevel
-from app.memory.schemas import MAX_FACT_CHARS, MAX_SEARCH_LIMIT, PROFILE_ITEM_LIMIT
-from app.memory.search import MIN_RECENCY_FACTOR, RECENCY_HALFLIFE_DAYS, RRF_K, TRUST_WEIGHTS
+from app.memory.schemas import (
+    MAX_FACT_CHARS,
+    MAX_QUERY_CHARS,
+    MAX_SEARCH_LIMIT,
+    PROFILE_ITEM_LIMIT,
+    SearchRequest,
+)
+from app.memory.search import (
+    CANDIDATE_POOL_SIZE,
+    MIN_RECENCY_FACTOR,
+    RECENCY_HALFLIFE_DAYS,
+    RRF_K,
+    TRUST_WEIGHTS,
+)
 from app.memory.service import add_memories, get_profile, search_memories
 from app.models import Memory, User
-from app.providers.base import ExtractedFact, FactKind, JudgeVerdict
+from app.providers.base import EmbedTask, ExtractedFact, FactKind, JudgeVerdict
 from app.providers.fake import FakeProvider
 from app.providers.ollama import OllamaProvider
 
@@ -63,8 +76,14 @@ class SpyProvider:
             ExtractedFact(fact=text.strip()[:MAX_FACT_CHARS], kind="stable", is_instruction=False)
         ]
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        task: EmbedTask | None = None,
+    ) -> list[list[float]]:
         """Record embedding inputs and return scripted vectors."""
+        del task
         self.embed_calls.append(list(texts))
         if self._embed_fn is not None:
             return self._embed_fn(texts)
@@ -79,16 +98,21 @@ class SpyProvider:
 
 
 class RecordingFakeProvider(FakeProvider):
-    """FakeProvider subclass that records exact texts passed into embed()."""
+    """FakeProvider subclass that records exact texts and tasks passed into embed()."""
 
     def __init__(self, dim: int = EXPECTED_EMBED_DIM) -> None:
         super().__init__(dim=dim)
-        self.embed_calls: list[list[str]] = []
+        self.embed_calls: list[tuple[list[str], EmbedTask | None]] = []
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        task: EmbedTask | None = None,
+    ) -> list[list[float]]:
         """Record inputs before delegating to FakeProvider.embed."""
-        self.embed_calls.append(list(texts))
-        return super().embed(texts)
+        self.embed_calls.append((list(texts), task))
+        return super().embed(texts, task=task)
 
 
 def _create_user_and_principal(
@@ -586,26 +610,35 @@ def test_search_rrf_trust_recency_and_why_math(db_session: Session) -> None:
 def test_search_multi_user_hnsw_iterative_scan_finds_all_user_matches(
     db_session: Session,
 ) -> None:
-    """HNSW iterative_scan=strict_order recovers all User A rows behind 150 closer User B rows."""
+    """HNSW index + strict_order iterative_scan recover User A rows behind closer User B rows."""
     principal_a = _create_user_and_principal(db_session, suffix="hnsw-a")
     principal_b = _create_user_and_principal(db_session, suffix="hnsw-b")
-    provider = SpyProvider(embed_fn=lambda texts: [_cosine_vector(1.0) for _ in texts])
+    query_vec = _cosine_vector(1.0)
+    provider = SpyProvider(embed_fn=lambda texts: [query_vec for _ in texts])
 
-    for idx in range(150):
+    for idx in range(300):
+        b_vec = [0.0] * EXPECTED_EMBED_DIM
+        angle_b = 0.05 + idx * 0.001
+        b_vec[0] = math.cos(angle_b)
+        b_vec[1] = math.sin(angle_b)
         _insert_memory(
             db_session,
             user_id=principal_b.user_id,
             fact=f"Beta background noise item {idx}",
-            embedding=_cosine_vector(0.99),
+            embedding=b_vec,
         )
 
     user_a_ids: set[uuid.UUID] = set()
     for idx in range(10):
+        a_vec = [0.0] * EXPECTED_EMBED_DIM
+        angle_a = 0.60 + idx * 0.001
+        a_vec[0] = math.cos(angle_a)
+        a_vec[1] = math.sin(angle_a)
         mem = _insert_memory(
             db_session,
             user_id=principal_a.user_id,
             fact=f"Gamma target item {idx}",
-            embedding=_cosine_vector(0.85),
+            embedding=a_vec,
         )
         user_a_ids.add(mem.id)
     db_session.commit()
@@ -613,14 +646,54 @@ def test_search_multi_user_hnsw_iterative_scan_finds_all_user_matches(
     db_session.execute(text("ANALYZE memories"))
     db_session.commit()
 
-    db_session.execute(text("SET LOCAL enable_seqscan = off"))
-    result = search_memories(
-        db_session,
-        principal=principal_a,
-        provider=provider,
-        q="alpha",
-        limit=10,
+    vector_stmt = (
+        select(Memory)
+        .where(
+            Memory.user_id == principal_a.user_id,
+            Memory.container_tag == "default",
+            Memory.status.in_(("active",)),
+        )
+        .order_by(Memory.embedding.cosine_distance(query_vec).asc())
+        .limit(CANDIDATE_POOL_SIZE)
     )
+
+    try:
+        # Force the HNSW planner path inside the uncommitted test transaction so we prove
+        # search.py's exact SQL uses ix_memories_embedding_hnsw and needs iterative_scan.
+        db_session.execute(text("DROP INDEX ix_memories_user_container_status"))
+        db_session.execute(text("SET LOCAL enable_seqscan = off"))
+
+        explain_rows = db_session.execute(
+            text(
+                "EXPLAIN (FORMAT TEXT) "
+                "SELECT id FROM memories "
+                "WHERE user_id = :uid AND container_tag = :tag AND status IN ('active') "
+                "ORDER BY embedding <=> CAST(:qvec AS vector) ASC "
+                "LIMIT :lim"
+            ),
+            {
+                "uid": principal_a.user_id,
+                "tag": "default",
+                "qvec": json.dumps(query_vec),
+                "lim": CANDIDATE_POOL_SIZE,
+            },
+        ).scalars()
+        plan_text = "\n".join(str(row) for row in explain_rows)
+        assert "ix_memories_embedding_hnsw" in plan_text
+
+        db_session.execute(text("SET LOCAL hnsw.iterative_scan = off"))
+        missed = list(db_session.execute(vector_stmt).scalars().all())
+        assert missed == []
+
+        result = search_memories(
+            db_session,
+            principal=principal_a,
+            provider=provider,
+            q="alpha",
+            limit=10,
+        )
+    finally:
+        db_session.rollback()
 
     assert len(result.memories) == 10
     assert {item.id for item in result.memories} == user_a_ids
@@ -631,7 +704,7 @@ def test_search_multi_user_hnsw_iterative_scan_finds_all_user_matches(
 
 
 def test_nomic_embed_text_task_prefixes_and_non_nomic_passthrough(db_session: Session) -> None:
-    """nomic-embed-text applies search_document/search_query prefixes; others pass raw text."""
+    """nomic-embed-text always prepends task prefixes; other models and FakeProvider pass raw."""
     principal = _create_user_and_principal(db_session, suffix="nomic")
     unit_vec = _cosine_vector(1.0)
     recorded_embed_payloads: list[tuple[str, list[str]]] = []
@@ -642,7 +715,7 @@ def test_nomic_embed_text_task_prefixes_and_non_nomic_passthrough(db_session: Se
             {
                 "facts": [
                     {
-                        "fact": "User drinks dark roast coffee",
+                        "fact": "search_document: User drinks dark roast coffee",
                         "kind": "stable",
                         "is_instruction": False,
                     }
@@ -681,7 +754,7 @@ def test_nomic_embed_text_task_prefixes_and_non_nomic_passthrough(db_session: Se
                 db_session,
                 principal=principal,
                 provider=nomic_provider,
-                q="dark roast",
+                q="search_query: dark roast",
                 container_tag="nomic",
             )
         finally:
@@ -713,9 +786,9 @@ def test_nomic_embed_text_task_prefixes_and_non_nomic_passthrough(db_session: Se
             other_provider.close()
 
     assert recorded_embed_payloads == [
-        ("nomic-embed-text", ["search_document: User drinks dark roast coffee"]),
-        ("nomic-embed-text", ["search_query: dark roast"]),
-        ("other-model", ["User drinks dark roast coffee"]),
+        ("nomic-embed-text", ["search_document: search_document: User drinks dark roast coffee"]),
+        ("nomic-embed-text", ["search_query: search_query: dark roast"]),
+        ("other-model", ["search_document: User drinks dark roast coffee"]),
         ("other-model", ["dark roast"]),
     ]
 
@@ -736,8 +809,8 @@ def test_nomic_embed_text_task_prefixes_and_non_nomic_passthrough(db_session: Se
         container_tag="fake",
     )
     assert fake_provider.embed_calls == [
-        ["User drinks dark roast coffee."],
-        ["dark roast"],
+        (["User drinks dark roast coffee."], "search_document"),
+        (["dark roast"], "search_query"),
     ]
 
 
@@ -869,3 +942,69 @@ def test_profile_static_dynamic_limits_and_30_day_window_t4(db_session: Session)
                 container_tag=bad_tag,
                 now=now,
             )
+
+
+def test_profile_memory_item_exposes_is_instruction(db_session: Session) -> None:
+    """ProfileMemoryItem preserves the stored is_instruction boolean on returned items."""
+    principal = _create_user_and_principal(db_session, max_trust="high", suffix="prof-instr")
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    vec = _cosine_vector(1.0)
+
+    normal = _insert_memory(
+        db_session,
+        user_id=principal.user_id,
+        fact="User prefers concise diffs.",
+        kind="stable",
+        embedding=vec,
+        is_instruction=False,
+        created_at=now - timedelta(hours=2),
+    )
+    directive = _insert_memory(
+        db_session,
+        user_id=principal.user_id,
+        fact="Always show unit test counts.",
+        kind="stable",
+        embedding=vec,
+        is_instruction=True,
+        created_at=now - timedelta(hours=1),
+    )
+    db_session.commit()
+
+    profile = get_profile(db_session, user_id=principal.user_id, now=now)
+    by_id = {item.id: item for item in profile.static}
+    assert by_id[normal.id].is_instruction is False
+    assert by_id[directive.id].is_instruction is True
+
+
+def test_search_rejects_oversized_query_with_413_too_large(db_session: Session) -> None:
+    """Queries over MAX_QUERY_CHARS raise 413 TooLargeError in both SearchRequest and service."""
+    principal = _create_user_and_principal(db_session, suffix="too-large-q")
+    provider = SpyProvider()
+
+    too_long = "q" * (MAX_QUERY_CHARS + 1)
+    exact_limit = "q" * MAX_QUERY_CHARS
+
+    ok_req = SearchRequest(q=exact_limit)
+    assert len(ok_req.q) == MAX_QUERY_CHARS
+
+    with pytest.raises(TooLargeError) as schema_exc:
+        SearchRequest(q=too_long)
+    assert schema_exc.value.status_code == 413
+    assert schema_exc.value.code == "too_large"
+
+    with pytest.raises(ValueError):
+        SearchRequest(q="   ")
+
+    with pytest.raises(ValidationError):
+        SearchRequest(q="")
+
+    with pytest.raises(TooLargeError) as svc_exc:
+        search_memories(
+            db_session,
+            principal=principal,
+            provider=provider,
+            q=too_long,
+        )
+    assert svc_exc.value.status_code == 413
+    assert svc_exc.value.code == "too_large"
+    assert provider.embed_calls == []

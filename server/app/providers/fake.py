@@ -6,7 +6,7 @@ import re
 
 from app.config import EXPECTED_EMBED_DIM
 from app.memory.policy import matches_instruction_heuristic
-from app.providers.base import ExtractedFact, FactKind, JudgeVerdict
+from app.providers.base import EmbedTask, ExtractedFact, FactKind, JudgeVerdict
 
 _WORD_RE = re.compile(r"[^\W_']+(?:'[^\W_']+)*")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
@@ -33,8 +33,14 @@ class FakeProvider:
             raise ValueError("Embedding dimension must be positive.")
         self.dim = dim
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        task: EmbedTask | None = None,
+    ) -> list[list[float]]:
         """Embed texts via deterministic MD5 word hashing and L2 normalization."""
+        del task
         vectors: list[list[float]] = []
         for text in texts:
             words = _WORD_RE.findall(text.lower())

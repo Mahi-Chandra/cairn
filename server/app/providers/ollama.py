@@ -9,6 +9,7 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from app.providers.base import (
+    EmbedTask,
     ExtractedFact,
     ExtractionFailedError,
     ExtractionResponse,
@@ -52,6 +53,19 @@ Respond ONLY with valid JSON matching this schema:
 """
 
 
+def prepare_embed_texts(
+    texts: list[str],
+    *,
+    task: EmbedTask | None,
+    embed_model: str,
+) -> list[str]:
+    """Always prepend the nomic-embed-text task prefix when task is given and using nomic."""
+    if task is not None and "nomic-embed-text" in embed_model:
+        prefix = f"{task}: "
+        return [f"{prefix}{item}" for item in texts]
+    return texts
+
+
 class OllamaProvider:
     """LLMProvider implementation backed by a local or remote Ollama HTTP API."""
 
@@ -81,15 +95,21 @@ class OllamaProvider:
         if self._owns_client:
             self._client.close()
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        task: EmbedTask | None = None,
+    ) -> list[list[float]]:
         """Generate embedding vectors for the given texts via POST /api/embed."""
         if not texts:
             return []
 
+        prepared_texts = prepare_embed_texts(texts, task=task, embed_model=self.embed_model)
         endpoint = "/api/embed"
         response = self._post(
             endpoint,
-            {"model": self.embed_model, "input": texts},
+            {"model": self.embed_model, "input": prepared_texts},
             model_name=self.embed_model,
         )
         if not response.is_success:

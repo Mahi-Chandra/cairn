@@ -28,6 +28,7 @@ from app.memory.schemas import MAX_CHUNK_CHARS, MAX_CONTENT_CHARS, MAX_FACT_CHAR
 from app.memory.service import add_memories, forget_as_console, forget_as_key
 from app.models import Memory, MemoryEvent, RawInput, User
 from app.providers.base import (
+    EmbedTask,
     ExtractedFact,
     ExtractionFailedError,
     JudgeVerdict,
@@ -72,8 +73,14 @@ class SpyProvider:
             ExtractedFact(fact=text.strip()[:MAX_FACT_CHARS], kind="stable", is_instruction=False)
         ]
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        task: EmbedTask | None = None,
+    ) -> list[list[float]]:
         """Record embedding batch and return unit vectors."""
+        del task
         self.embed_calls.append(list(texts))
         if self._embed_fn is not None:
             return self._embed_fn(texts)

@@ -142,6 +142,7 @@ def _to_profile_item(row: Memory) -> ProfileMemoryItem:
         source=cast(SourceType, row.source),
         trust=cast(TrustLevel, row.effective_trust),
         status=cast(MemoryStatus, row.status),
+        is_instruction=row.is_instruction,
         created_at=row.created_at,
     )
 

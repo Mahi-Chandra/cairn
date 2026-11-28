@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 FactKind = Literal["stable", "recent"]
 JudgeVerdict = Literal["duplicate", "contradicts", "unrelated"]
+EmbedTask = Literal["search_document", "search_query"]
 
 
 class ExtractedFact(BaseModel):
@@ -61,7 +62,12 @@ class ExtractionFailedError(ProviderError):
 class LLMProvider(Protocol):
     """Protocol for embedding, fact extraction, and contradiction judgement."""
 
-    def embed(self, texts: list[str]) -> list[list[float]]:
+    def embed(
+        self,
+        texts: list[str],
+        *,
+        task: EmbedTask | None = None,
+    ) -> list[list[float]]:
         """Return one L2-normalized embedding vector per input text."""
         ...
 

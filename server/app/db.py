@@ -6,12 +6,14 @@ from functools import lru_cache
 import psycopg
 from pgvector.psycopg import register_vector
 from psycopg.types import TypeInfo
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import ConnectionPoolEntry
 
 from app.config import get_settings
+
+MIN_PGVECTOR_VERSION: tuple[int, int, int] = (0, 8, 0)
 
 
 class Base(DeclarativeBase):
@@ -36,6 +38,52 @@ def create_db_engine(database_url: str | None = None) -> Engine:
     engine = create_engine(url, pool_pre_ping=True, hide_parameters=True)
     event.listen(engine, "connect", _register_pgvector_on_connect)
     return engine
+
+
+def parse_pgvector_version(version_str: str) -> tuple[int, ...]:
+    """Parse a Postgres pgvector extversion string like '0.8.7' into an integer tuple."""
+    parts: list[int] = []
+    for raw_part in version_str.strip().split("."):
+        digits = ""
+        for ch in raw_part:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int(digits))
+    if not parts:
+        raise ValueError(f"Unparseable pgvector version string: {version_str!r}")
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def verify_pgvector_version(engine: Engine) -> str:
+    """Verify PostgreSQL has the pgvector extension installed at >= 0.8.0."""
+    with engine.connect() as conn:
+        installed = conn.execute(
+            text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+        ).scalar_one_or_none()
+    if installed is None:
+        raise RuntimeError(
+            "pgvector extension 'vector' is not installed in the database. "
+            "PostgreSQL 16+ with pgvector >= 0.8.0 is required for hnsw.iterative_scan."
+        )
+    installed_str = str(installed)
+    try:
+        parsed = parse_pgvector_version(installed_str)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Unrecognized pgvector version {installed_str!r}; pgvector >= 0.8.0 is required."
+        ) from exc
+    if parsed[:3] < MIN_PGVECTOR_VERSION:
+        raise RuntimeError(
+            f"Installed pgvector version {installed_str} is older than required 0.8.0 "
+            "(needed for hnsw.iterative_scan). Upgrade pgvector to >= 0.8.0."
+        )
+    return installed_str
 
 
 @lru_cache

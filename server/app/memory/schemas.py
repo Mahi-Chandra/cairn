@@ -7,12 +7,14 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.errors import TooLargeError
 from app.memory.policy import MemoryStatus, SourceType, TrustLevel
 from app.models import CONTAINER_TAG_PATTERN
 from app.providers.base import FactKind
 
 CONTAINER_TAG_RE = re.compile(CONTAINER_TAG_PATTERN)
 MAX_CONTENT_CHARS = 20_000
+MAX_QUERY_CHARS = 2_000
 MAX_FACT_CHARS = 300
 MAX_FACTS_PER_ADD = 20
 MAX_CHUNK_CHARS = 4_000
@@ -107,10 +109,12 @@ class SearchRequest(BaseModel):
 
     @field_validator("q")
     @classmethod
-    def validate_q_not_blank(cls, value: str) -> str:
-        """Reject whitespace-only search queries without echoing caller text."""
+    def validate_q(cls, value: str) -> str:
+        """Reject blank or oversized search queries without echoing caller text."""
         if not value.strip():
             raise ValueError("q must not be empty or whitespace only.")
+        if len(value) > MAX_QUERY_CHARS:
+            raise TooLargeError(f"Query exceeds the {MAX_QUERY_CHARS}-character limit.")
         return value
 
     @field_validator("container_tag")
@@ -164,6 +168,7 @@ class ProfileMemoryItem(BaseModel):
     source: SourceType
     trust: TrustLevel
     status: MemoryStatus
+    is_instruction: bool = False
     created_at: datetime
 
 

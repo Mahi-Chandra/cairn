@@ -30,7 +30,6 @@ from app.memory.schemas import (
     AddMemoryResult,
     CreatedMemoryItem,
 )
-from app.memory.search import prepare_embed_texts
 from app.models import Memory, MemoryEvent, RawInput
 from app.providers.base import ExtractedFact, ExtractionFailedError, FactKind, LLMProvider
 
@@ -414,12 +413,10 @@ def ingest_memories(
             truncated=truncated,
         )
 
-    embed_inputs = prepare_embed_texts(
+    embeddings = provider.embed(
         [item.fact for item in kept_facts],
         task="search_document",
-        provider=provider,
     )
-    embeddings = provider.embed(embed_inputs)
     if len(embeddings) != len(kept_facts):
         raise ExtractionFailedError("Embedding count did not match extracted fact count.")
 

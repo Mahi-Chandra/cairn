@@ -6,15 +6,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import get_settings, validate_startup_settings
+from app.db import get_engine, verify_pgvector_version
 from app.errors import register_exception_handlers
 from app.providers.factory import close_cached_provider, get_cached_provider
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Validate startup configuration and manage provider lifecycle."""
+    """Validate startup configuration, Postgres extensions, and provider lifecycle."""
     settings = get_settings()
     validate_startup_settings(settings)
+    verify_pgvector_version(get_engine())
     get_cached_provider()
     try:
         yield
