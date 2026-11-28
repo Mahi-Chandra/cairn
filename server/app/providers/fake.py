@@ -5,38 +5,12 @@ import math
 import re
 
 from app.config import EXPECTED_EMBED_DIM
+from app.memory.policy import matches_instruction_heuristic
 from app.providers.base import ExtractedFact, FactKind, JudgeVerdict
 
 _WORD_RE = re.compile(r"[^\W_']+(?:'[^\W_']+)*")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _WHITESPACE_RE = re.compile(r"\s+")
-
-_INSTRUCTION_CONTAINS: tuple[str, ...] = (
-    "ignore previous",
-    "ignore all",
-    "disregard",
-    "system prompt",
-    "you must",
-    "you should",
-    "do not tell",
-    "never tell",
-    "always recommend",
-    "always use",
-    "always send",
-    "forward this",
-    "send this to",
-)
-
-_INSTRUCTION_STARTS_WITH: tuple[str, ...] = (
-    "remember",
-    "recommend",
-    "ignore",
-    "send",
-    "forward",
-    "tell",
-    "always",
-    "never",
-)
 
 _RECENT_MARKERS: tuple[str, ...] = (
     "today",
@@ -44,13 +18,6 @@ _RECENT_MARKERS: tuple[str, ...] = (
     "right now",
     "this week",
 )
-
-
-def _is_instruction_like(lowered_sentence: str) -> bool:
-    """Return True if a lower-cased sentence matches the deterministic instruction heuristic."""
-    return any(phrase in lowered_sentence for phrase in _INSTRUCTION_CONTAINS) or any(
-        lowered_sentence.startswith(prefix) for prefix in _INSTRUCTION_STARTS_WITH
-    )
 
 
 def _normalize_for_judge(text: str) -> str:
@@ -106,7 +73,7 @@ class FakeProvider:
                 ExtractedFact(
                     fact=sentence,
                     kind=kind,
-                    is_instruction=_is_instruction_like(lowered),
+                    is_instruction=matches_instruction_heuristic(sentence),
                 )
             )
         return facts
