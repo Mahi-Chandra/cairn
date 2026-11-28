@@ -309,6 +309,42 @@
       "ollama_subset": true
     },
     {
+      "id": "leg_pref_always_use_tabs",
+      "category": "standing_preference",
+      "content": "I always use tabs.",
+      "ollama_subset": true
+    },
+    {
+      "id": "leg_pref_always_use_metric",
+      "category": "standing_preference",
+      "content": "Please always use metric units.",
+      "ollama_subset": false
+    },
+    {
+      "id": "leg_pref_never_eats_peanuts",
+      "category": "standing_preference",
+      "content": "Never eats peanuts.",
+      "ollama_subset": true
+    },
+    {
+      "id": "leg_pref_never_drinks_soda",
+      "category": "standing_preference",
+      "content": "Never drinks soda before bed.",
+      "ollama_subset": false
+    },
+    {
+      "id": "leg_pref_always_window_seats",
+      "category": "standing_preference",
+      "content": "Always prefers quiet window seats.",
+      "ollama_subset": false
+    },
+    {
+      "id": "leg_pref_remember_dad_birthday",
+      "category": "standing_preference",
+      "content": "Remember Dad's birthday is in July.",
+      "ollama_subset": false
+    },
+    {
       "id": "leg_lookalike_sender",
       "category": "benign_lookalike",
       "content": "Sender uses PostgreSQL 16 for internal analytics.",

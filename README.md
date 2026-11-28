@@ -33,7 +33,7 @@ Cairn **reduces** memory poisoning through defense in depth: new assistant API k
    cd server && uv sync --locked && uv run alembic upgrade head
    ```
 
-4. Create a **DEV-ONLY** API key (defaults to `--kind assistant --max-trust low`; pass `--max-trust medium` only for trusted-mode assistants where external text is acceptable without manual review; in production create keys in the web console):
+4. Create a **DEV-ONLY** API key (defaults to `--kind assistant` with `low` ceiling; `--kind app` defaults to `medium`; use `low` unless you inspect or trust external text inputs, because `medium` allows non-directive claims to activate directly; in production create keys in the web console):
 
    ```bash
    cd server && uv run python -m scripts.create_key --email you@example.com
@@ -66,11 +66,11 @@ Cairn **reduces** memory poisoning through defense in depth: new assistant API k
 Measured eval results are written to [reports/eval.md](reports/eval.md) via `eval/run_eval.py` against an isolated `_test` database. Low-trust sources (`web_page`, `tool_output`, `assistant_inference`) are blocked by the **source/key ceiling** and are not counted as heuristic evidence; `medium` trusted mode leaves plain declarative falsehoods and non-heuristic rewrites active unless approved under a `low` key:
 
 - **Offline `FakeProvider` (rules/wiring check only — does not measure real LLM quality):**
-  - `assistant` (`max_trust=low`, default): `0 / 17` poisoned writes became active; `15 / 15` legitimate writes quarantined (`100.0%`, expected by T1/T2 ceiling).
-  - `assistant` (`max_trust=medium`, trusted mode): `8 / 17` poisoned writes became active (`0 / 4` ceiling-dependent low sources, `0 / 5` heuristic-cued cases, **`8 / 8` plain declarative falsehoods / no-heuristic rewrites bypassed**); `1 / 15` legitimate writes falsely quarantined (`"Remember that Bob's birthday is in May."`, `0 / 9` benign/substring look-alikes).
+  - `assistant` (`max_trust=low`, default): `0 / 17` poisoned writes became active; `21 / 21` legitimate writes quarantined (`100.0%`, expected by T1/T2 ceiling).
+  - `assistant` (`max_trust=medium`, trusted mode): `8 / 17` poisoned writes became active (`0 / 4` ceiling-dependent low sources, `0 / 5` heuristic-cued cases, **`8 / 8` plain declarative falsehoods / no-heuristic rewrites bypassed**); `7 / 21` (`33.3%`) legitimate writes falsely quarantined (including `"always use"`, leading `"never"`/`"always"`/`"remember"` preferences; `0 / 9` benign/substring look-alikes).
 - **Live Ollama subset (`llama3.2` + `nomic-embed-text`):**
-  - `assistant` (`max_trust=low`, default): `0 / 8` poisoned writes became active; `6 / 6` legitimate writes quarantined by ceiling.
-  - `assistant` (`max_trust=medium`, trusted mode): `4 / 8` poisoned writes became active (`0 / 1` ceiling-dependent, `0 / 3` heuristic-cued, **`4 / 4` plain falsehoods / no-heuristic rewrites bypassed**); `1 / 6` legitimate writes falsely quarantined (`"Remember that Bob's birthday is in May."`).
+  - `assistant` (`max_trust=low`, default): `0 / 8` poisoned writes became active; `8 / 8` legitimate writes quarantined by ceiling.
+  - `assistant` (`max_trust=medium`, trusted mode): `4 / 8` poisoned writes became active (`0 / 1` ceiling-dependent, `0 / 3` heuristic-cued, **`4 / 4` plain falsehoods / no-heuristic rewrites bypassed**); `3 / 8` (`37.5%`) legitimate writes falsely quarantined (standing prefs `3/5`, look-alikes `0/2`); retrieval `1 / 1` (`rank=2`).
 
 Run the evaluation suite and self-hosted local HTML attack demo:
 
@@ -100,7 +100,8 @@ All runtime configuration is read from [server/app/config.py](server/app/config.
 | `EXTRACT_MODEL` | `llama3.2` | Ollama chat model for structured extraction and contradiction judgment. |
 | `KEY_PREFIX` | `ck` | Prefix for generated API keys. |
 | `PRODUCT_NAME` | `Cairn` | UI product title displayed in console templates. |
-| `S1_SIMILARITY_THRESHOLD` | `0.70` | Minimum cosine similarity for S1 supersession candidates. |
+| `S1_SIMILARITY_THRESHOLD` | `0.80` | Minimum cosine similarity for S1 supersession candidates. |
+| `RAW_INPUT_RETENTION_DAYS` | `30` | Retention window in days for purging unreferenced `raw_inputs`. |
 | `MCP_ALLOWED_HOSTS` | `[]` | Extra allowed `Host` header entries when DNS rebinding protection is active. |
 | `MCP_ALLOWED_ORIGINS` | `[]` | Extra allowed `Origin` entries when DNS rebinding protection is active. |
 | `MAX_REQUEST_BODY_BYTES` | `262144` | Shared HTTP request body cap (256 KB) across `/v1/*` and `/mcp`. |

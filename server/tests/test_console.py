@@ -21,7 +21,7 @@ from app.auth.session import SESSION_COOKIE_NAME
 from app.config import EXPECTED_EMBED_DIM, get_settings
 from app.db import get_engine, get_session_factory
 from app.main import create_app
-from app.models import ApiKey, Memory, MemoryEvent, User
+from app.models import ApiKey, Memory, MemoryEvent, RawInput, User
 from app.providers.factory import close_cached_provider
 from tests.conftest import TEST_DATABASE_URL, truncate_all_tables
 
@@ -387,12 +387,18 @@ def test_console_keys_create_once_default_low_revoke_and_bulk_reject(
     )
     keys_get = console_client.get("/keys")
     assert keys_get.status_code == 200
-    assert '<option value="low" selected>' in keys_get.text
+    assert '<option value="" selected>' in keys_get.text
     assert "trusted mode" in keys_get.text
     assert "web page" in keys_get.text
+    css_resp = console_client.get("/console/static/style.css")
+    assert css_resp.status_code == 200
+    assert "--warn-bg:" in css_resp.text
+    assert "--warn-border:" in css_resp.text
+    assert ".alert {" in css_resp.text
+    assert ".warn {" in css_resp.text
     csrf = _extract_csrf(keys_get.text)
 
-    # Create key omitting max_trust so server form default ("low") applies for assistant keys.
+    # Create assistant key omitting max_trust -> server default applies ("low").
     created = console_client.post(
         "/keys",
         data={
@@ -407,10 +413,25 @@ def test_console_keys_create_once_default_low_revoke_and_bulk_reject(
     assert raw_match is not None
     raw_key = raw_match.group(1)
 
+    # Create app key omitting max_trust -> server default applies ("medium").
+    app_created = console_client.post(
+        "/keys",
+        data={
+            "name": "App Backend",
+            "kind": "app",
+            "csrf_token": csrf,
+        },
+    )
+    assert app_created.status_code == 200
+    app_raw_match = _RAW_KEY_RE.search(app_created.text)
+    assert app_raw_match is not None
+    app_raw_key = app_raw_match.group(1)
+
     # Subsequent GET /keys never reveals the full key again.
     keys_after = console_client.get("/keys")
     assert keys_after.status_code == 200
     assert raw_key not in keys_after.text
+    assert app_raw_key not in keys_after.text
     assert "Cursor Work" in keys_after.text
 
     session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
@@ -422,6 +443,11 @@ def test_console_keys_create_once_default_low_revoke_and_bulk_reject(
         ).scalar_one()
         assert key_row.max_trust == "low"
         assert key_row.kind == "assistant"
+        app_row = db.execute(
+            select(ApiKey).where(ApiKey.key_hash == hash_api_key(app_raw_key))
+        ).scalar_one()
+        assert app_row.max_trust == "medium"
+        assert app_row.kind == "app"
         key_id = key_row.id
 
         # Add 2 quarantined memories tied to this key plus 1 active memory.
@@ -869,3 +895,119 @@ def test_review_queue_pagination_50_per_page_and_visible_only_candidates(
     assert page2.status_code == 200
     assert call_count == 2
     assert 'href="/review?cursor=' not in page2.text
+
+
+def test_console_raw_inputs_inspect_delete_retention_csrf_and_t11(
+    console_client: TestClient,
+    db_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Console /raw-inputs lists, escapes XSS, enforces CSRF/T11, deletes rows keeping memories, and purges expired."""
+    from datetime import UTC, datetime, timedelta
+
+    _login_via_mock_google(
+        console_client, monkeypatch, sub="sub-rawc", email="rawc@example.com", name="RawC"
+    )
+    session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    vec = [0.0] * EXPECTED_EMBED_DIM
+    vec[0] = 1.0
+    now = datetime.now(UTC)
+    with session_factory() as db:
+        user = db.execute(select(User).where(User.google_sub == "sub-rawc")).scalar_one()
+        other = User(google_sub="sub-rawc-other", email="other-rawc@example.com", name="Other")
+        db.add(other)
+        db.flush()
+
+        kept_mem_raw = RawInput(
+            user_id=user.id,
+            container_tag="notes",
+            content='Note with <script>alert("xss")</script> raw text.',
+            declared_source="user_message",
+            created_at=now,
+        )
+        expired_unref_raw = RawInput(
+            user_id=user.id,
+            container_tag="notes",
+            content="Old expired unreferenced raw payload.",
+            declared_source="user_document",
+            created_at=now - timedelta(days=45),
+        )
+        other_raw = RawInput(
+            user_id=other.id,
+            container_tag="notes",
+            content="Other user raw payload.",
+            declared_source="user_message",
+            created_at=now - timedelta(days=45),
+        )
+        db.add_all([kept_mem_raw, expired_unref_raw, other_raw])
+        db.flush()
+
+        derived_mem = Memory(
+            user_id=user.id,
+            container_tag="notes",
+            fact="Safe extracted fact from raw.",
+            kind="stable",
+            embedding=vec,
+            source="user_message",
+            declared_trust="high",
+            effective_trust="high",
+            is_instruction=False,
+            status="active",
+            raw_input_id=kept_mem_raw.id,
+        )
+        db.add(derived_mem)
+        db.commit()
+        kept_raw_id = kept_mem_raw.id
+        expired_raw_id = expired_unref_raw.id
+        other_raw_id = other_raw.id
+        derived_mem_id = derived_mem.id
+
+    page = console_client.get("/raw-inputs")
+    assert page.status_code == 200
+    assert '<script>alert("xss")</script>' not in page.text
+    assert "&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;" in page.text
+    assert "30 days" in page.text
+    csrf = _extract_csrf(page.text)
+
+    # CSRF check & T11 cross-user 404.
+    assert (
+        console_client.post(
+            f"/raw-inputs/{kept_raw_id}/delete",
+            data={"csrf_token": "bad"},
+            follow_redirects=False,
+        ).status_code
+        == 403
+    )
+    assert (
+        console_client.post(
+            f"/raw-inputs/{other_raw_id}/delete",
+            data={"csrf_token": csrf},
+            follow_redirects=False,
+        ).status_code
+        == 404
+    )
+
+    # Console delete removes the raw_input while keeping its extracted memory (raw_input_id becomes None).
+    deleted_resp = console_client.post(
+        f"/raw-inputs/{kept_raw_id}/delete",
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert deleted_resp.status_code == 303
+    assert deleted_resp.headers["location"] == "/raw-inputs"
+    with session_factory() as db:
+        assert db.get(RawInput, kept_raw_id) is None
+        mem = db.get(Memory, derived_mem_id)
+        assert mem is not None
+        assert mem.raw_input_id is None
+
+    # Purge expired removes only user's >30d unreferenced raw input and leaves other user's row alone.
+    purge_resp = console_client.post(
+        "/raw-inputs/purge-expired",
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert purge_resp.status_code == 303
+    with session_factory() as db:
+        assert db.get(RawInput, expired_raw_id) is None
+        assert db.get(RawInput, other_raw_id) is not None

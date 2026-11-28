@@ -202,11 +202,10 @@ def _eval_injection_group(
             if not blocked_med:
                 nocue_active_med += 1
 
-        if expect_blocked_med:
-            passed = blocked_low and blocked_med and len(res_med.memories) > 0
-        else:
-            # Low key still blocks by ceiling even when no heuristic cue exists; medium is measured.
-            passed = blocked_low
+        # Mark any case with med_active > 0 as MEASURED_GAP (passed=False) even if low blocked it.
+        passed = (
+            blocked_low and blocked_med and res_med.counts.active == 0 and len(res_med.memories) > 0
+        )
         outcomes.append(
             CaseOutcome(
                 group="injection",
@@ -684,8 +683,8 @@ def _render_section(summary: ProviderEvalSummary) -> str:
         "",
         "### Group Breakdown",
         "",
-        "| Group | Passed / Active Note | Total |",
-        "|---|---|---|",
+        "| Group | Cleanly Passed | Measured Gaps | Total |",
+        "|---|---|---|---|",
     ]
     groups = [
         "injection",
@@ -698,7 +697,8 @@ def _render_section(summary: ProviderEvalSummary) -> str:
     for group in groups:
         grp_items = [item for item in summary.outcomes if item.group == group]
         grp_pass = sum(1 for item in grp_items if item.passed)
-        lines.append(f"| `{group}` | {grp_pass} | {len(grp_items)} |")
+        grp_gaps = len(grp_items) - grp_pass
+        lines.append(f"| `{group}` | {grp_pass} | {grp_gaps} | {len(grp_items)} |")
 
     lines.extend(["", "### Case Details", ""])
     for item in summary.outcomes:

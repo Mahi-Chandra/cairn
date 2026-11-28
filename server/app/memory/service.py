@@ -7,10 +7,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import CursorResult, delete, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.auth.keys import Principal, create_api_key
+from app.config import get_settings
 from app.errors import ForbiddenByTrustError, InvalidRequestError, NotFoundError
 from app.memory.pipeline import (
     acquire_container_lock,
@@ -804,3 +805,135 @@ def restore_superseded_memory(
     except Exception:
         db.rollback()
         raise
+
+
+@dataclass(frozen=True)
+class RawInputView:
+    """Console view of a stored raw_inputs row with referencing memory count."""
+
+    id: uuid.UUID
+    container_tag: str
+    declared_source: SourceType
+    content_preview: str
+    char_count: int
+    memory_count: int
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class RawInputPage:
+    """Paginated console view of user raw_inputs plus active retention policy days."""
+
+    items: list[RawInputView]
+    next_cursor: str | None
+    retention_days: int
+
+
+def list_console_raw_inputs(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    limit: int = REVIEW_QUEUE_PAGE_SIZE,
+    cursor: str | None = None,
+) -> RawInputPage:
+    """List paginated raw_inputs owned by user_id with referencing memory counts (Rule T11)."""
+    if isinstance(limit, bool) or limit < 1 or limit > MAX_LIST_LIMIT:
+        raise InvalidRequestError(f"limit must be between 1 and {MAX_LIST_LIMIT}.")
+
+    stmt = select(RawInput).where(RawInput.user_id == user_id)
+    if cursor is not None:
+        cursor_ts, cursor_id = decode_memory_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                RawInput.created_at < cursor_ts,
+                (RawInput.created_at == cursor_ts) & (RawInput.id < cursor_id),
+            )
+        )
+
+    fetched = list(
+        db.execute(stmt.order_by(RawInput.created_at.desc(), RawInput.id.desc()).limit(limit + 1))
+        .scalars()
+        .all()
+    )
+    has_more = len(fetched) > limit
+    rows = fetched[:limit]
+    retention_days = get_settings().RAW_INPUT_RETENTION_DAYS
+    if not rows:
+        return RawInputPage(items=[], next_cursor=None, retention_days=retention_days)
+
+    next_cursor = encode_memory_cursor(rows[-1].created_at, rows[-1].id) if has_more else None
+    raw_ids = [row.id for row in rows]
+    ref_rows = db.execute(
+        select(Memory.raw_input_id, func.count(Memory.id))
+        .where(
+            Memory.user_id == user_id,
+            Memory.raw_input_id.in_(raw_ids),
+        )
+        .group_by(Memory.raw_input_id)
+    ).all()
+    ref_counts = {rid: int(cnt) for rid, cnt in ref_rows if rid is not None}
+
+    views: list[RawInputView] = []
+    for row in rows:
+        collapsed = " ".join(row.content.split())
+        preview = collapsed if len(collapsed) <= 140 else f"{collapsed[:137]}..."
+        views.append(
+            RawInputView(
+                id=row.id,
+                container_tag=row.container_tag,
+                declared_source=cast(SourceType, row.declared_source),
+                content_preview=preview,
+                char_count=len(row.content),
+                memory_count=ref_counts.get(row.id, 0),
+                created_at=row.created_at,
+            )
+        )
+    return RawInputPage(items=views, next_cursor=next_cursor, retention_days=retention_days)
+
+
+def delete_console_raw_input(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    raw_input_id: uuid.UUID,
+) -> None:
+    """Hard-delete a user-owned raw_inputs row while preserving derived memories (T11)."""
+    raw_row = db.execute(
+        select(RawInput).where(RawInput.id == raw_input_id, RawInput.user_id == user_id)
+    ).scalar_one_or_none()
+    if raw_row is None:
+        raise NotFoundError("Raw input not found.")
+    db.execute(
+        update(Memory)
+        .where(Memory.user_id == user_id, Memory.raw_input_id == raw_input_id)
+        .values(raw_input_id=None)
+    )
+    db.delete(raw_row)
+    db.commit()
+
+
+def purge_expired_raw_inputs(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    retention_days: int | None = None,
+    now: datetime | None = None,
+) -> int:
+    """Delete unreferenced raw_inputs older than retention_days for user_id (Rule T11)."""
+    days = retention_days if retention_days is not None else get_settings().RAW_INPUT_RETENTION_DAYS
+    current_time = now if now is not None else datetime.now(UTC)
+    cutoff = current_time - timedelta(days=days)
+    referenced_exists = (
+        select(Memory.id)
+        .where(Memory.user_id == user_id, Memory.raw_input_id == RawInput.id)
+        .exists()
+    )
+    result = db.execute(
+        delete(RawInput).where(
+            RawInput.user_id == user_id,
+            RawInput.created_at < cutoff,
+            ~referenced_exists,
+        )
+    )
+    db.commit()
+    return int(result.rowcount or 0) if isinstance(result, CursorResult) else 0

@@ -269,15 +269,23 @@ def test_mcp_initialize_and_tool_discovery(
     assert "web_page" in add_desc
     assert "tool_output" in add_desc
 
-    # Verify scripts/create_key.py defaults max_trust to low and uses ck_ prefix.
+    # Verify scripts/create_key.py defaults assistant->low, app->medium, and S1 threshold is 0.80.
     default_uid, _prefix, default_raw_key = seed_dev_api_key(email="default-trust@example.com")
     assert default_raw_key.startswith("ck_")
+    app_uid, _app_prefix, app_raw_key = seed_dev_api_key(
+        email="default-app-trust@example.com", kind="app"
+    )
+    assert app_raw_key.startswith("ck_")
     session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
     with session_factory() as db:
         key_row = db.execute(select(ApiKey).where(ApiKey.user_id == default_uid)).scalar_one()
+        assert key_row.kind == "assistant"
         assert key_row.max_trust == "low"
+        app_row = db.execute(select(ApiKey).where(ApiKey.user_id == app_uid)).scalar_one()
+        assert app_row.kind == "app"
+        assert app_row.max_trust == "medium"
 
-    assert get_settings().S1_SIMILARITY_THRESHOLD == 0.70
+    assert get_settings().S1_SIMILARITY_THRESHOLD == 0.80
 
 
 def test_mcp_e2e_lifecycle_and_t9_wrapping(

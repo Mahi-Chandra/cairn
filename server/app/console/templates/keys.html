@@ -14,29 +14,33 @@
 <div class="card">
   <h2>Create API Key</h2>
   <p class="muted">
-    Trust ceiling caps what facts a key can make active: <code>low</code> (default for assistant
-    keys) sends every fact to the review queue before activation; <code>medium</code> is an
-    explicit <strong>trusted mode</strong> opt-in that activates ordinary non-instruction facts directly;
-    <code>high</code> lets a fact claimed as <code>user_message</code> become active even if it is
-    instruction-like.
+    Default ceiling depends on key kind: <code>assistant</code> keys default to <code>low</code>
+    (every write goes to the review queue before activation); <code>app</code> keys default to
+    <code>medium</code> (ordinary non-instruction facts activate immediately while instruction-like
+    facts stay quarantined). Opting into <code>high</code> lets <code>user_message</code> facts
+    activate even when instruction-like.
   </p>
   <div class="alert">
-    <strong>Trusted-mode warning:</strong> With a <code>medium</code> key, if an assistant reads a
-    web page or external text and writes facts under <code>user_message</code>/<code>user_document</code>,
-    poisoned claims phrased without instruction words can plant active memories without review.
+    <strong>Trusted-mode warning:</strong> Opting an assistant key into <code>medium</code> (trusted
+    mode) lets a web page or external text the assistant reads and writes under
+    <code>user_document</code>/<code>user_message</code> plant active memories if phrased without
+    instruction words. Keep <code>assistant</code> keys on <code>low</code> unless you inspect or
+    trust that integration, and keep <code>app</code> keys on <code>low</code> if the app ingests
+    untrusted external content.
   </div>
   <form method="post" action="/keys">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <label>Name <input type="text" name="name" required maxlength="128" placeholder="Cursor laptop"></label>
     <label>Kind
       <select name="kind">
-        <option value="assistant" selected>assistant</option>
-        <option value="app">app</option>
+        <option value="assistant" selected>assistant (default: low)</option>
+        <option value="app">app (default: medium)</option>
       </select>
     </label>
     <label>Trust Ceiling
       <select name="max_trust">
-        <option value="low" selected>low (default)</option>
+        <option value="" selected>default (low for assistant, medium for app)</option>
+        <option value="low">low</option>
         <option value="medium">medium (trusted mode)</option>
         <option value="high">high</option>
       </select>

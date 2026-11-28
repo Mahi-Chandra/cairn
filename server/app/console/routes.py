@@ -270,7 +270,7 @@ def create_key_route(
     request: Request,
     name: str = Form(default=""),
     kind: str = Form(default="assistant"),
-    max_trust: str = Form(default="low"),
+    max_trust: str = Form(default=""),
     csrf_token: str = Form(default=""),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> Response:
@@ -280,6 +280,9 @@ def create_key_route(
     if user is None:
         return RedirectResponse(url="/login", status_code=303)
 
+    resolved_max_trust = (
+        max_trust.strip() if max_trust.strip() else ("medium" if kind == "app" else "low")
+    )
     error_message: str | None = None
     raw_key: str | None = None
     status_code = 200
@@ -289,7 +292,7 @@ def create_key_route(
             user_id=user.id,
             name=name,
             kind=kind,
-            max_trust=max_trust,
+            max_trust=resolved_max_trust,
         )
     except InvalidRequestError as exc:
         error_message = exc.message
@@ -483,3 +486,68 @@ def forget_memory_console_route(
         return RedirectResponse(url="/login", status_code=303)
     service.forget_as_console(db, user_id=user.id, memory_id=memory_id)
     return RedirectResponse(url="/memories", status_code=303)
+
+
+@router.get("/raw-inputs", response_model=None)
+def raw_inputs_page(
+    request: Request,
+    cursor: str | None = Query(default=None),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """List raw_inputs owned by the signed-in console user for inspection and deletion."""
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    page = service.list_console_raw_inputs(
+        db,
+        user_id=user.id,
+        limit=service.REVIEW_QUEUE_PAGE_SIZE,
+        cursor=cursor,
+    )
+    next_page_url = (
+        f"/raw-inputs?{urlencode({'cursor': page.next_cursor})}"
+        if page.next_cursor is not None
+        else None
+    )
+    return _render_console(
+        request,
+        "raw_inputs.html",
+        title="Raw Inputs",
+        current_user=user,
+        context={
+            "items": page.items,
+            "retention_days": page.retention_days,
+            "next_page_url": next_page_url,
+        },
+    )
+
+
+@router.post("/raw-inputs/purge-expired", response_model=None)
+def purge_expired_raw_inputs_route(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Delete unreferenced expired raw_inputs for the signed-in console user."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.purge_expired_raw_inputs(db, user_id=user.id)
+    return RedirectResponse(url="/raw-inputs", status_code=303)
+
+
+@router.post("/raw-inputs/{raw_input_id}/delete", response_model=None)
+def delete_raw_input_console_route(
+    raw_input_id: uuid.UUID,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Delete one user-owned raw_inputs row from the console (CSRF + Rule T11)."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.delete_console_raw_input(db, user_id=user.id, raw_input_id=raw_input_id)
+    return RedirectResponse(url="/raw-inputs", status_code=303)

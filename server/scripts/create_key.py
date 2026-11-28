@@ -33,10 +33,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-trust",
         choices=tuple(TRUST_ORDER.keys()),
-        default="low",
+        default=None,
         help=(
-            "Trust ceiling for the API key (low, medium, high; default: low; "
-            "medium is trusted mode: external text can become active without review)."
+            "Trust ceiling for the API key (default: low for assistant keys, medium for app keys; "
+            "medium on assistant keys is trusted mode where external text can activate without review)."
         ),
     )
     return parser
@@ -48,9 +48,12 @@ def seed_dev_api_key(
     name: str | None = None,
     key_name: str = "dev-key",
     kind: KeyKind = "assistant",
-    max_trust: TrustLevel = "low",
+    max_trust: TrustLevel | None = None,
 ) -> tuple[uuid.UUID, str, str]:
     """Find or create a dev user by email, mint one API key, commit, and return (user_id, prefix, raw_key)."""
+    resolved_max_trust: TrustLevel = (
+        max_trust if max_trust is not None else ("medium" if kind == "app" else "low")
+    )
     db = get_session_factory()()
     try:
         user = (
@@ -72,7 +75,7 @@ def seed_dev_api_key(
             user_id=user.id,
             name=key_name,
             kind=kind,
-            max_trust=max_trust,
+            max_trust=resolved_max_trust,
         )
         db.commit()
         return user.id, row.key_prefix, raw_key
@@ -98,7 +101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         name=args.name,
         key_name=key_name,
         kind=cast(KeyKind, args.kind),
-        max_trust=cast(TrustLevel, args.max_trust),
+        max_trust=cast(TrustLevel, args.max_trust) if args.max_trust is not None else None,
     )
     print(f"DEV-ONLY key created for user_id={user_id} prefix={key_prefix} (printed once):")
     print(raw_key)

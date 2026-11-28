@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
@@ -31,7 +32,12 @@ from app.memory.schemas import (
     MAX_FACTS_PER_ADD,
     MAX_JUDGE_CALLS_PER_ADD,
 )
-from app.memory.service import add_memories, forget_as_console, forget_as_key
+from app.memory.service import (
+    add_memories,
+    forget_as_console,
+    forget_as_key,
+    purge_expired_raw_inputs,
+)
 from app.models import Memory, MemoryEvent, RawInput, User
 from app.providers.base import (
     EmbedTask,
@@ -778,24 +784,24 @@ def test_low_effective_trust_instruction_uses_low_effective_trust_reason(
     assert med_event.detail["reason"] == "instruction_requires_high_trust"
 
 
-def test_supersession_similarity_boundary_070_included_069_excluded_s1(
+def test_supersession_similarity_boundary_080_included_079_excluded_s1(
     db_session: Session,
 ) -> None:
-    """S1 boundary: cosine similarity 0.70 is included and 0.69 is excluded."""
+    """S1 boundary: cosine similarity 0.80 is included and 0.79 is excluded."""
     principal = _create_user_and_principal(db_session, max_trust="high")
-    mem_070 = _insert_memory(
+    mem_080 = _insert_memory(
         db_session,
         user_id=principal.user_id,
         container_tag="boundary",
-        fact="Exactly 0.70 similarity",
-        embedding=_cosine_vector(0.70),
+        fact="Exactly 0.80 similarity",
+        embedding=_cosine_vector(0.80),
     )
     _insert_memory(
         db_session,
         user_id=principal.user_id,
         container_tag="boundary",
-        fact="Just below 0.69 similarity",
-        embedding=_cosine_vector(0.69),
+        fact="Just below 0.79 similarity",
+        embedding=_cosine_vector(0.79),
     )
     db_session.commit()
 
@@ -805,25 +811,25 @@ def test_supersession_similarity_boundary_070_included_069_excluded_s1(
         "boundary",
         _cosine_vector(1.0),
     )
-    assert [c.id for c in candidates] == [mem_070.id]
+    assert [c.id for c in candidates] == [mem_080.id]
 
 
 def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: Session) -> None:
-    """S1 & T11: enforce cosine sim >=0.70, top-5 cap, and user/container/status scoping."""
+    """S1 & T11: enforce cosine sim >=0.80, top-5 cap, and user/container/status scoping."""
     principal_a = _create_user_and_principal(db_session, max_trust="high", suffix="usera")
     principal_b = _create_user_and_principal(db_session, max_trust="high", suffix="userb")
 
-    # Below-threshold active memory in same user/container (sim 0.69 < 0.70).
+    # Below-threshold active memory in same user/container (sim 0.79 < 0.80).
     _insert_memory(
         db_session,
         user_id=principal_a.user_id,
         container_tag="work",
-        fact="Below threshold 0.69",
-        embedding=_cosine_vector(0.69),
+        fact="Below threshold 0.79",
+        embedding=_cosine_vector(0.79),
     )
 
     # 7 above-threshold active memories in same user/container.
-    sims = [0.72, 0.77, 0.82, 0.86, 0.90, 0.95, 0.99]
+    sims = [0.81, 0.85, 0.88, 0.91, 0.94, 0.97, 0.99]
     for sim in sims:
         _insert_memory(
             db_session,
@@ -875,10 +881,10 @@ def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: S
     )
     assert [c.fact for c in direct_candidates] == [
         "Candidate sim 0.99",
-        "Candidate sim 0.95",
-        "Candidate sim 0.90",
-        "Candidate sim 0.86",
-        "Candidate sim 0.82",
+        "Candidate sim 0.97",
+        "Candidate sim 0.94",
+        "Candidate sim 0.91",
+        "Candidate sim 0.88",
     ]
 
     spy = SpyProvider(
@@ -900,10 +906,10 @@ def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: S
     judged_existing = [existing for _new, existing in spy.judge_calls]
     assert judged_existing == [
         "Candidate sim 0.99",
-        "Candidate sim 0.95",
-        "Candidate sim 0.90",
-        "Candidate sim 0.86",
-        "Candidate sim 0.82",
+        "Candidate sim 0.97",
+        "Candidate sim 0.94",
+        "Candidate sim 0.91",
+        "Candidate sim 0.88",
     ]
 
     for untouched in (other_container_mem, other_user_mem, quarantined_mem, superseded_mem):
@@ -1694,5 +1700,67 @@ def test_chunk_level_taint_marks_all_extracted_facts_and_event_detail(
                 select(MemoryEvent).where(MemoryEvent.memory_id == clean_res.memories[0].id)
             ).scalar_one()
             assert "tainted_by_chunk" not in clean_evt.detail
+    finally:
+        truncate_all_tables(db_engine)
+
+
+def test_purge_expired_raw_inputs_respects_retention_and_references(
+    db_engine: Engine,
+) -> None:
+    """purge_expired_raw_inputs deletes only unreferenced rows older than RAW_INPUT_RETENTION_DAYS."""
+    truncate_all_tables(db_engine)
+    session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    now = datetime(2026, 11, 29, tzinfo=UTC)
+    try:
+        with session_factory() as db:
+            owner = _create_user_and_principal(db, max_trust="high", suffix="ret-owner")
+            other = _create_user_and_principal(db, max_trust="high", suffix="ret-other")
+
+            old_unref = RawInput(
+                user_id=owner.user_id,
+                container_tag="default",
+                content="Old unreferenced content.",
+                declared_source="user_message",
+                created_at=now - timedelta(days=31),
+            )
+            old_ref = RawInput(
+                user_id=owner.user_id,
+                container_tag="default",
+                content="Old referenced content.",
+                declared_source="user_message",
+                created_at=now - timedelta(days=45),
+            )
+            recent_unref = RawInput(
+                user_id=owner.user_id,
+                container_tag="default",
+                content="Recent unreferenced content.",
+                declared_source="user_message",
+                created_at=now - timedelta(days=10),
+            )
+            other_old_unref = RawInput(
+                user_id=other.user_id,
+                container_tag="default",
+                content="Other user old unreferenced content.",
+                declared_source="user_message",
+                created_at=now - timedelta(days=45),
+            )
+            db.add_all([old_unref, old_ref, recent_unref, other_old_unref])
+            db.flush()
+
+            _insert_memory(
+                db,
+                user_id=owner.user_id,
+                container_tag="default",
+                fact="Active memory referencing old_ref.",
+                embedding=_cosine_vector(1.0),
+            ).raw_input_id = old_ref.id
+            db.commit()
+
+            deleted_count = purge_expired_raw_inputs(db, user_id=owner.user_id, now=now)
+            assert deleted_count == 1
+            assert db.get(RawInput, old_unref.id) is None
+            assert db.get(RawInput, old_ref.id) is not None
+            assert db.get(RawInput, recent_unref.id) is not None
+            assert db.get(RawInput, other_old_unref.id) is not None
     finally:
         truncate_all_tables(db_engine)
