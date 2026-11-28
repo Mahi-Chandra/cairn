@@ -12,8 +12,6 @@ from alembic import op
 from pgvector.sqlalchemy import Vector
 from sqlalchemy.dialects import postgresql
 
-from app.config import EXPECTED_EMBED_DIM
-
 revision: str = "0001"
 down_revision: str | None = None
 branch_labels: str | Sequence[str] | None = None
@@ -139,7 +137,7 @@ def upgrade() -> None:
         sa.Column("container_tag", sa.Text(), nullable=False),
         sa.Column("fact", sa.Text(), nullable=False),
         sa.Column("kind", sa.Text(), nullable=False),
-        sa.Column("embedding", Vector(EXPECTED_EMBED_DIM), nullable=False),
+        sa.Column("embedding", Vector(768), nullable=False),
         sa.Column(
             "tsv",
             postgresql.TSVECTOR(),

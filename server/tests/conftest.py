@@ -70,7 +70,13 @@ def run_alembic(db_url: str, action: str, revision: str) -> None:
 
 
 def truncate_all_tables(engine: Engine) -> None:
-    """Truncate all application tables in the test database."""
+    """Truncate all application tables in a verified test database."""
+    db_name = engine.url.database or ""
+    if not db_name.endswith(("_test", "_test_migration")):
+        raise RuntimeError(
+            f"Refusing to truncate non-test database {db_name!r}; "
+            "database name must end with '_test' or '_test_migration'."
+        )
     with engine.begin() as conn:
         conn.execute(
             text(

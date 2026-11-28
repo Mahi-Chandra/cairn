@@ -25,3 +25,8 @@ Architectural and tooling decisions made during the Cairn build.
 - **Nullable `raw_inputs.key_id` & `memories.created_by_key_id` with `ON DELETE SET NULL`**: Both key foreign keys use `ondelete="SET NULL"` (and `nullable=True` at the schema level) so key removal never cascades-deletes user memories or raw inputs.
 - **Test Database Isolation**: Tests run against a separate `cairn_test` database (and `cairn_test_migration` for the Alembic upgrade/downgrade cycle test) via `TRUNCATE ... RESTART IDENTITY CASCADE` between tests, keeping tests deterministic and order-independent.
 - **Schema Inspection Note (`sqlalchemy==2.1.9`)**: `inspect(engine).get_columns("memories")` warns on unrecognized custom type `vector` unless `pgvector` is registered in `ischema_names`; `test_schema.py` verifies `vector(768)` and `tsvector` generated expressions directly via `pg_attribute` (`format_type`) and `information_schema.columns`.
+
+## Pre-Step 2 Fixes
+- **Test Truncation Guard**: `truncate_all_tables` in `server/tests/conftest.py` now raises `RuntimeError` unless `engine.url.database` ends with `"_test"` or `"_test_migration"`, preventing accidental truncation of a non-test database.
+- **Self-Contained Initial Migration**: Removed the `app.config` import from `server/migrations/versions/0001_initial_schema.py` and used `Vector(768)` directly so historical migrations remain immutable and decoupled from application config changes.
+- **Test Cleanup**: Removed the no-op `assert idx >= 0` loop assertion in `server/tests/test_schema.py`.

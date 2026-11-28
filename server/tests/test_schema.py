@@ -166,12 +166,11 @@ def test_memories_status_constraint(db_session: Session) -> None:
     db_session.rollback()
 
     user = _make_user(db_session)
-    for idx, status in enumerate(("active", "quarantined", "superseded", "rejected")):
+    for status in ("active", "quarantined", "superseded", "rejected"):
         mem = _make_memory(user.id, fact=f"Fact with status {status}", status=status)
         db_session.add(mem)
         db_session.flush()
         assert mem.status == status
-        assert idx >= 0
 
 
 def test_other_check_constraints(db_session: Session) -> None:
