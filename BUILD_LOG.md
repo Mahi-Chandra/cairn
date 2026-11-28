@@ -36,3 +36,10 @@ Chronological record of build steps, verifications, and outcomes for Cairn.
 - **Sub-agents:** 4A (Schemas), 4B (Pipeline and Service), 4C (Tests)
 - **Built:** Pre-Step 4 fixes (`hide_parameters=True` on all engines, catch-all 500 `internal_error` handler + `uvicorn.error` log filter, expanded `normalize_policy_text` for leading symbols/numbering and punctuation runs, `disable_existing_loggers=False` in Alembic `env.py`), write-path Pydantic schemas (`app/memory/schemas.py`), ingestion/chunking/advisory-lock/S1–S3 supersession pipeline (`app/memory/pipeline.py`), memory service (`app/memory/service.py`), and write-path/concurrency/trust tests (`tests/test_write_path.py`).
 - **Verified:** `ruff check`, `ruff format --check`, `mypy app migrations tests scripts`, and `pytest -q` (`188 passed` against real Compose PostgreSQL + pgvector).
+
+## Step 5 — Read Path
+- **Date:** 2026-11-28
+- **Branch:** `app-build`
+- **Sub-agents:** 5A (Search), 5B (Profile), 5C (Tests)
+- **Built:** Pre-Step 5 fixes (`forget_as_key`/`forget_as_console`, `AddMemoryResult.truncated`, short-circuit first duplicate in `resolve_and_store_active_fact`, `low_effective_trust` reason precedence, mid-batch `judge` rollback & `0.80`/`0.79` boundary tests), hybrid pgvector + tsvector RRF search (`app/memory/search.py`) with `SET LOCAL hnsw.iterative_scan = strict_order` and `nomic-embed-text` task prefixes (`prepare_embed_texts`), search/profile schemas (`app/memory/schemas.py`), `search_memories`/`get_profile` service functions (`app/memory/service.py`), and search/profile/scoping/HNSW tests (`tests/test_search.py`).
+- **Verified:** `EXPLAIN` multi-user HNSW test (`0` rows without `iterative_scan` vs `50` rows with `strict_order`), `ruff check`, `ruff format --check`, `mypy app migrations tests scripts`, and `pytest -q` (`198 passed`).
