@@ -6,7 +6,7 @@ Cairn **reduces** memory poisoning through defense in depth: new assistant API k
 
 ## Requirements
 
-- **PostgreSQL 16** with **pgvector >= 0.8.0** (required for `hnsw.iterative_scan = strict_order` on filtered multi-user vector search; `docker-compose.yml` uses `pgvector/pgvector:pg16`, which ships pgvector `0.8.7`). Startup fails fast if the installed `vector` extension is missing or older than `0.8.0`.
+- **PostgreSQL 16** with **pgvector >= 0.8.0** (required for `hnsw.iterative_scan = strict_order` on filtered multiuser vector search; `docker-compose.yml` uses `pgvector/pgvector:pg16`, which ships pgvector `0.8.7`). Startup fails fast if the installed `vector` extension is missing or older than `0.8.0`.
 - **Python 3.12** managed with `uv`.
 - **Ollama** (`nomic-embed-text` + `llama3.2`, or `LLM_PROVIDER=fake` for offline development and tests).
 
