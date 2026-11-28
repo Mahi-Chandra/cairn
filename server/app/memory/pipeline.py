@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.keys import Principal
 from app.config import get_settings
-from app.errors import InvalidRequestError, QuotaExceededError, TooLargeError
+from app.errors import InvalidRequestError, TooLargeError
 from app.memory.policy import (
     SOURCE_TRUST,
     TRUST_ORDER,
@@ -27,6 +27,7 @@ from app.memory.schemas import (
     MAX_CONTENT_CHARS,
     MAX_FACT_CHARS,
     MAX_FACTS_PER_ADD,
+    MAX_JUDGE_CALLS_PER_ADD,
     AddCounts,
     AddMemoryResult,
     CreatedMemoryItem,
@@ -121,15 +122,15 @@ def acquire_container_lock(db: Session, user_id: uuid.UUID, container_tag: str) 
     db.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
 
 
-def _enforce_quarantine_quota(
+def _has_quarantine_quota(
     db: Session,
     *,
     user_id: uuid.UUID,
     created_by_key_id: uuid.UUID | None,
-) -> None:
-    """Reject additional quarantined inserts once a key reaches MAX_QUARANTINED_PER_KEY."""
+) -> bool:
+    """Return True if created_by_key_id is below MAX_QUARANTINED_PER_KEY, False when full."""
     if created_by_key_id is None:
-        return
+        return True
     max_quarantined = get_settings().MAX_QUARANTINED_PER_KEY
     current_count = db.execute(
         select(func.count(Memory.id)).where(
@@ -138,8 +139,7 @@ def _enforce_quarantine_quota(
             Memory.status == "quarantined",
         )
     ).scalar_one()
-    if int(current_count) >= max_quarantined:
-        raise QuotaExceededError("Quarantined memory quota exceeded for this API key.")
+    return int(current_count) < max_quarantined
 
 
 def find_supersession_candidates(
@@ -193,7 +193,9 @@ def resolve_and_store_active_fact(
     created_by_key_id: uuid.UUID | None = None,
     respect_trust_comparison: bool = True,
     exclude_memory_id: uuid.UUID | None = None,
-) -> tuple[Memory | None, Literal["active", "quarantined", "duplicate"]]:
+    judge_budget: list[int] | None = None,
+    stats: dict[str, int] | None = None,
+) -> tuple[Memory | None, Literal["active", "quarantined", "duplicate", "quarantine_dropped"]]:
     """Run S1-S3 supersession/dedup for an eligible-active fact and persist rows/events."""
     candidates = find_supersession_candidates(
         db,
@@ -205,13 +207,22 @@ def resolve_and_store_active_fact(
 
     duplicate_candidate: Memory | None = None
     contradicting_candidates: list[Memory] = []
+    skipped_judging = False
     for candidate in candidates:
+        if judge_budget is not None and judge_budget[0] <= 0:
+            skipped_judging = True
+            break
+        if judge_budget is not None:
+            judge_budget[0] -= 1
         verdict = provider.judge(fact, candidate.fact)
         if verdict == "duplicate":
             duplicate_candidate = candidate
             break
         if verdict == "contradicts":
             contradicting_candidates.append(candidate)
+
+    if skipped_judging and stats is not None:
+        stats["judge_skipped"] = stats.get("judge_skipped", 0) + 1
 
     now = datetime.now(UTC)
 
@@ -241,11 +252,12 @@ def resolve_and_store_active_fact(
             for cand in contradicting_candidates
         )
         if respect_trust_comparison and has_higher_trust_existing:
-            _enforce_quarantine_quota(
+            if not _has_quarantine_quota(
                 db,
                 user_id=user_id,
                 created_by_key_id=created_by_key_id,
-            )
+            ):
+                return None, "quarantine_dropped"
             quarantined_mem = Memory(
                 user_id=user_id,
                 container_tag=container_tag,
@@ -456,8 +468,12 @@ def ingest_memories(
 
     counts = AddCounts(dropped=dropped)
     created_memories: list[Memory] = []
+    judge_budget = [MAX_JUDGE_CALLS_PER_ADD]
+    judge_stats: dict[str, int] = {"judge_skipped": 0}
 
     try:
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        db.execute(text("SET LOCAL idle_in_transaction_session_timeout = '60s'"))
         acquire_container_lock(db, principal.user_id, container_tag)
 
         for fact_item, embedding in zip(kept_facts, embeddings, strict=True):
@@ -468,11 +484,13 @@ def ingest_memories(
 
             if initial_status == "quarantined":
                 # T5: Quarantined facts skip S1-S3 completely.
-                _enforce_quarantine_quota(
+                if not _has_quarantine_quota(
                     db,
                     user_id=principal.user_id,
                     created_by_key_id=principal.key_id,
-                )
+                ):
+                    counts.quarantine_dropped += 1
+                    continue
                 quarantined_mem = Memory(
                     user_id=principal.user_id,
                     container_tag=container_tag,
@@ -529,9 +547,13 @@ def ingest_memories(
                 raw_input_id=raw_input_id,
                 created_by_key_id=principal.key_id,
                 respect_trust_comparison=True,
+                judge_budget=judge_budget,
+                stats=judge_stats,
             )
             if outcome == "duplicate":
                 counts.duplicates += 1
+            elif outcome == "quarantine_dropped":
+                counts.quarantine_dropped += 1
             elif outcome == "quarantined":
                 counts.quarantined += 1
                 if stored_mem is not None:
@@ -541,6 +563,7 @@ def ingest_memories(
                 if stored_mem is not None:
                     created_memories.append(stored_mem)
 
+        counts.judge_skipped = judge_stats["judge_skipped"]
         result_items = [CreatedMemoryItem.model_validate(mem) for mem in created_memories]
         db.commit()
     except Exception:

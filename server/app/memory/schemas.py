@@ -17,6 +17,7 @@ MAX_CONTENT_CHARS = 20_000
 MAX_QUERY_CHARS = 2_000
 MAX_FACT_CHARS = 300
 MAX_FACTS_PER_ADD = 20
+MAX_JUDGE_CALLS_PER_ADD = 25
 MAX_CHUNK_CHARS = 4_000
 MAX_SEARCH_LIMIT = 50
 DEFAULT_SEARCH_LIMIT = 10
@@ -77,6 +78,8 @@ class AddCounts(BaseModel):
     quarantined: int = 0
     duplicates: int = 0
     dropped: int = 0
+    quarantine_dropped: int = 0
+    judge_skipped: int = 0
 
 
 class AddMemoryResult(BaseModel):

@@ -885,8 +885,14 @@ def test_formatter_collapses_whitespace_strips_cf_and_prevents_line_forgery() ->
     assert formatted.count("<memories_data>") == 1
     assert formatted.count("</memories_data>") == 1
     assert "&lt;memories_data>&lt;/memories_data>" in formatted
+    assert (
+        "(id=00000000-0000-0000-0000-000000000000 kind=stable source=user_message "
+        "trust=high status=active)"
+    ) in formatted
     item_lines = [line for line in formatted.splitlines() if line.startswith("- [id=")]
     assert len(item_lines) == 1
+    assert "[" not in item_lines[0].split("]", 1)[1]
+    assert "]" not in item_lines[0].split("]", 1)[1]
     assert item_lines[0].startswith(
         f"- [id={real_id} kind=stable source=user_document trust=medium status=active] "
     )
@@ -994,10 +1000,11 @@ def test_mcp_dns_rebinding_protection_enabled_in_prod_only(
     db_engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """DNS rebinding protection stays off in ENV=dev and enforces Host/Origin in ENV=prod."""
+    """DNS rebinding protection is off only in dev and derives allowed hosts from BASE_URL in prod."""
     monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
     monkeypatch.setenv("LLM_PROVIDER", "fake")
     monkeypatch.setenv("ENV", "prod")
+    monkeypatch.setenv("BASE_URL", "https://cairn.example.com")
     monkeypatch.setenv("SESSION_SECRET", "prod-test-session-secret-at-least-32-chars")
     get_settings.cache_clear()
     get_engine.cache_clear()
@@ -1008,21 +1015,22 @@ def test_mcp_dns_rebinding_protection_enabled_in_prod_only(
     try:
         _uid, _prefix, raw_key = seed_dev_api_key(email="prod-dns@example.com")
         with TestClient(create_app()) as prod_client:
-            rejected = prod_client.post(
-                "/mcp",
-                headers={
-                    "Host": "evil.example:8787",
-                    "Accept": "application/json, text/event-stream",
-                    "Authorization": f"Bearer {raw_key}",
-                },
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
-            )
-            assert rejected.status_code == 421
+            for bad_host in ("evil.example:8787", "localhost:8787"):
+                rejected = prod_client.post(
+                    "/mcp",
+                    headers={
+                        "Host": bad_host,
+                        "Accept": "application/json, text/event-stream",
+                        "Authorization": f"Bearer {raw_key}",
+                    },
+                    json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                )
+                assert rejected.status_code == 421
 
             allowed = prod_client.post(
                 "/mcp",
                 headers={
-                    "Host": "localhost:8787",
+                    "Host": "cairn.example.com",
                     "Accept": "application/json, text/event-stream",
                     "Authorization": f"Bearer {raw_key}",
                 },

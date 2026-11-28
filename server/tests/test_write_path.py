@@ -22,9 +22,15 @@ from app.errors import (
     NotFoundError,
     TooLargeError,
 )
-from app.memory.pipeline import chunk_content, find_supersession_candidates
+from app.memory.pipeline import acquire_container_lock, chunk_content, find_supersession_candidates
 from app.memory.policy import KeyKind, SourceType, TrustLevel
-from app.memory.schemas import MAX_CHUNK_CHARS, MAX_CONTENT_CHARS, MAX_FACT_CHARS, MAX_FACTS_PER_ADD
+from app.memory.schemas import (
+    MAX_CHUNK_CHARS,
+    MAX_CONTENT_CHARS,
+    MAX_FACT_CHARS,
+    MAX_FACTS_PER_ADD,
+    MAX_JUDGE_CALLS_PER_ADD,
+)
 from app.memory.service import add_memories, forget_as_console, forget_as_key
 from app.models import Memory, MemoryEvent, RawInput, User
 from app.providers.base import (
@@ -1454,5 +1460,127 @@ def test_advisory_lock_serializes_concurrent_adds_same_container(db_engine: Engi
             assert blue_mem.status == "superseded"
             assert blue_mem.superseded_by == green_mem.id
             assert green_mem.status == "active"
+    finally:
+        truncate_all_tables(db_engine)
+
+
+def test_add_caps_judge_calls_at_25_and_sets_timeouts_with_slow_judge(
+    db_engine: Engine,
+) -> None:
+    """Write path caps judge calls at 25, counts judge_skipped, and sets lock/idle timeouts."""
+    truncate_all_tables(db_engine)
+    session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    e0 = _cosine_vector(1.0)
+    try:
+        with session_factory() as db:
+            principal = _create_user_and_principal(db, max_trust="high", suffix="judge-cap")
+            for idx in range(5):
+                db.add(
+                    Memory(
+                        user_id=principal.user_id,
+                        container_tag="cap-box",
+                        fact=f"Existing baseline fact {idx}.",
+                        kind="stable",
+                        embedding=e0,
+                        source="user_message",
+                        declared_trust="high",
+                        effective_trust="high",
+                        is_instruction=False,
+                        status="active",
+                    )
+                )
+            db.commit()
+
+            seen_timeouts: list[tuple[str, str]] = []
+
+            def slow_extract(_text: str) -> list[ExtractedFact]:
+                return [
+                    ExtractedFact(fact=f"New fact {idx}.", kind="stable", is_instruction=False)
+                    for idx in range(10)
+                ]
+
+            def slow_judge(new_fact: str, existing_fact: str) -> JudgeVerdict:
+                del new_fact, existing_fact
+                if not seen_timeouts:
+                    lock_to = str(db.execute(text("SHOW lock_timeout")).scalar_one())
+                    idle_to = str(
+                        db.execute(text("SHOW idle_in_transaction_session_timeout")).scalar_one()
+                    )
+                    seen_timeouts.append((lock_to, idle_to))
+                return "unrelated"
+
+            provider = SpyProvider(extract_fn=slow_extract, judge_fn=slow_judge)
+            res = add_memories(
+                db,
+                principal=principal,
+                provider=provider,
+                content="Ten distinct facts for cap test.",
+                source="user_message",
+                container_tag="cap-box",
+            )
+            assert MAX_JUDGE_CALLS_PER_ADD == 25
+            assert len(provider.judge_calls) == 25
+            assert res.counts.active == 10
+            assert res.counts.judge_skipped == 5
+            assert seen_timeouts == [("5s", "1min")]
+
+        # Also verify slow fake judge holding the container lock forces a waiting tx to hit lock_timeout.
+        with session_factory() as setup_db:
+            principal_lock = _create_user_and_principal(
+                setup_db, max_trust="high", suffix="slow-lock"
+            )
+            setup_db.add(
+                Memory(
+                    user_id=principal_lock.user_id,
+                    container_tag="slow-box",
+                    fact="Seed fact for lock contention.",
+                    kind="stable",
+                    embedding=e0,
+                    source="user_message",
+                    declared_trust="high",
+                    effective_trust="high",
+                    is_instruction=False,
+                    status="active",
+                )
+            )
+            setup_db.commit()
+
+        in_slow_judge = threading.Event()
+        release_slow_judge = threading.Event()
+        errors: list[BaseException] = []
+
+        def blocking_judge(_new_fact: str, _existing_fact: str) -> JudgeVerdict:
+            in_slow_judge.set()
+            release_slow_judge.wait(timeout=5.0)
+            return "unrelated"
+
+        def holder_worker() -> None:
+            try:
+                with session_factory() as db_worker:
+                    add_memories(
+                        db_worker,
+                        principal=principal_lock,
+                        provider=SpyProvider(judge_fn=blocking_judge),
+                        content="Another fact competing for container lock.",
+                        source="user_message",
+                        container_tag="slow-box",
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        holder = threading.Thread(target=holder_worker)
+        holder.start()
+        try:
+            assert in_slow_judge.wait(timeout=5.0)
+            with session_factory() as waiter_db:
+                waiter_db.execute(text("SET LOCAL lock_timeout = '50ms'"))
+                with pytest.raises(SQLAlchemyError):
+                    acquire_container_lock(waiter_db, principal_lock.user_id, "slow-box")
+                waiter_db.rollback()
+        finally:
+            release_slow_judge.set()
+            holder.join(timeout=5.0)
+
+        assert errors == []
     finally:
         truncate_all_tables(db_engine)

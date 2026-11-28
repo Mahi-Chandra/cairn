@@ -11,7 +11,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.auth.keys import UNIFORM_UNAUTHORIZED_MESSAGE, Principal, authenticate_api_key
 from app.auth.rate_limit import check_key_rate_limit
 from app.db import get_session_factory
-from app.errors import RateLimitedError, UnauthorizedError
+from app.errors import RateLimitedError, UnauthorizedError, error_response
 
 
 def resolve_authorization_header(headers: Mapping[str, str] | None) -> str | None:
@@ -99,15 +99,7 @@ class MCPBearerAuthMiddleware:
         try:
             check_key_rate_limit(principal.key_id)
         except RateLimitedError as exc:
-            response = JSONResponse(
-                status_code=429,
-                content={
-                    "error": {
-                        "code": exc.code,
-                        "message": exc.message,
-                    }
-                },
-            )
+            response = error_response(429, exc.code, exc.message)
             await response(scope, receive, send)
             return
 

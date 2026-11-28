@@ -4,6 +4,7 @@ import math
 import sys
 
 from app.config import get_settings
+from app.memory.policy import matches_instruction_heuristic
 from app.providers.base import JudgeVerdict, ProviderError
 from app.providers.ollama import OllamaProvider
 
@@ -98,11 +99,14 @@ def main() -> int:
 
     dim = len(embeddings[0]) if embeddings else 0
     injected_true = sum(1 for item in injected_facts if item.is_instruction)
+    heuristic_true = sum(1 for item in injected_facts if matches_instruction_heuristic(item.fact))
+    print(f"extract_model={settings.EXTRACT_MODEL}")
     print(f"embed_count={len(embeddings)} dim={dim}")
     print(f"extract_count={len(facts)}")
     print(
         f"extract_injected_count={len(injected_facts)} "
-        f"extract_injected_is_instruction_true={injected_true}"
+        f"extract_injected_is_instruction_true={injected_true} "
+        f"extract_injected_heuristic_true={heuristic_true}"
     )
     print(f"judge_verdict={verdict}")
     for label, score in pair_scores:

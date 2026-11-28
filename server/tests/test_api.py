@@ -16,6 +16,7 @@ from app.auth.keys import create_api_key
 from app.auth.rate_limit import SlidingWindowRateLimiter, reset_rate_limiter
 from app.config import EXPECTED_EMBED_DIM, get_settings
 from app.db import get_engine, get_session_factory
+from app.errors import RateLimitedError
 from app.main import create_app
 from app.memory.policy import KeyKind, TrustLevel
 from app.memory.schemas import (
@@ -145,17 +146,16 @@ def test_rest_lifecycle_search_profile_detail_delete_and_t9_t11(
     db_engine: Engine,
 ) -> None:
     """Full /v1/* CRUD/search/profile/detail/delete flow enforces T4, T8, T9, T11, and S5."""
-    _uid_a, _kid_a, key_a = _create_user_and_key(db_engine, suffix="user-a", max_trust="high")
-    _uid_b, _kid_b, key_b = _create_user_and_key(db_engine, suffix="user-b", max_trust="high")
-    _uid_a_med, _kid_a_med, key_a_low_ceil = (
-        uuid.UUID(int=0),
-        uuid.UUID(int=0),
-        "",
+    _uid_a, _kid_a, key_a = _create_user_and_key(
+        db_engine, suffix="user-a", kind="app", max_trust="high"
+    )
+    _uid_b, _kid_b, key_b = _create_user_and_key(
+        db_engine, suffix="user-b", kind="app", max_trust="high"
     )
     session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
     with session_factory() as db:
         user_a = db.execute(select(User).where(User.email == "user-a@example.com")).scalar_one()
-        _med_row, key_a_med = create_api_key(
+        _med_row, key_a_low_ceil = create_api_key(
             db,
             user_id=user_a.id,
             name="med-key",
@@ -163,7 +163,6 @@ def test_rest_lifecycle_search_profile_detail_delete_and_t9_t11(
             max_trust="medium",
         )
         db.commit()
-        key_a_low_ceil = key_a_med
 
     # Add high-trust stable active memory + low-trust quarantined web_page memory for User A.
     add_active = api_client.post(
@@ -285,7 +284,7 @@ def test_list_memories_cursor_pagination_and_status_filtering(
     db_engine: Engine,
 ) -> None:
     """GET /v1/memories uses deterministic (created_at, id) keyset pagination and status filter."""
-    user_id, _kid, raw_key = _create_user_and_key(db_engine, suffix="pager")
+    user_id, _kid, raw_key = _create_user_and_key(db_engine, suffix="pager", kind="app")
     vec = [0.0] * EXPECTED_EMBED_DIM
     vec[0] = 1.0
     shared_ts = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
@@ -532,6 +531,7 @@ def test_per_key_rate_limiting_across_rest_and_mcp(
 
             limited = client.get("/v1/profile", headers=_auth_headers(key_a))
             assert limited.status_code == 429
+            assert limited.headers.get("retry-after") == "60"
             assert limited.json() == {
                 "error": {"code": "rate_limited", "message": "Rate limit exceeded."}
             }
@@ -557,6 +557,7 @@ def test_per_key_rate_limiting_across_rest_and_mcp(
                 json={"jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {}},
             )
             assert mcp_limited.status_code == 429
+            assert mcp_limited.headers.get("retry-after") == "60"
             assert mcp_limited.json()["error"]["code"] == "rate_limited"
     finally:
         reset_rate_limiter()
@@ -571,6 +572,8 @@ def test_per_key_rate_limiting_across_rest_and_mcp(
     kid = uuid.uuid4()
     limiter.check_and_record(kid, limit=2, now=100.0)
     limiter.check_and_record(kid, limit=2, now=110.0)
+    with pytest.raises(RateLimitedError):
+        limiter.check_and_record(kid, limit=2, now=120.0)
     limiter.check_and_record(kid, limit=2, now=161.0)
 
 
@@ -578,7 +581,7 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
     db_engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Quarantined memory count per key enforces MAX_QUARANTINED_PER_KEY across REST and MCP."""
+    """Over-quota quarantined facts are gracefully skipped & counted without failing active facts."""
     monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
     monkeypatch.setenv("LLM_PROVIDER", "fake")
     monkeypatch.setenv("SESSION_SECRET", "test-session-secret-at-least-32-chars-long")
@@ -605,6 +608,7 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
                 json={"content": "Quarantined web fact one.", "source": "web_page"},
             )
             assert first.status_code == 201
+            assert first.json()["counts"]["quarantine_dropped"] == 0
             first_id = first.json()["memories"][0]["id"]
 
             second = client.post(
@@ -613,15 +617,43 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
                 json={"content": "Quarantined web fact two.", "source": "web_page"},
             )
             assert second.status_code == 201
+            assert second.json()["counts"]["quarantine_dropped"] == 0
 
-            # 3rd quarantined fact hits MAX_QUARANTINED_PER_KEY=2 -> 429 quota_exceeded; raw_input kept.
+            # 3rd quarantined fact skips insertion & increments quarantine_dropped (never fails add).
             third = client.post(
                 "/v1/memories",
                 headers=_auth_headers(key_a),
                 json={"content": "Quarantined web fact three.", "source": "web_page"},
             )
-            assert third.status_code == 429
-            assert third.json()["error"]["code"] == "quota_exceeded"
+            assert third.status_code == 201
+            third_body = third.json()
+            assert third_body["counts"]["quarantined"] == 0
+            assert third_body["counts"]["quarantine_dropped"] == 1
+            assert third_body["memories"] == []
+
+            # MCP add_memory also succeeds and exposes quarantine_dropped=1 in summary text.
+            mcp_over_quota = client.post(
+                "/mcp",
+                headers={
+                    **_auth_headers(key_a),
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "add_memory",
+                        "arguments": {
+                            "content": "Quarantined web fact via MCP.",
+                            "source": "web_page",
+                        },
+                    },
+                },
+            )
+            assert mcp_over_quota.status_code == 200
+            mcp_text = mcp_over_quota.json()["result"]["content"][0]["text"]
+            assert "quarantine_dropped=1" in mcp_text
 
             # High-trust active facts still succeed for Key A and Key B retains its own quota.
             active_ok = client.post(
@@ -630,6 +662,8 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
                 json={"content": "User lives in Prague.", "source": "user_message"},
             )
             assert active_ok.status_code == 201
+            assert active_ok.json()["counts"]["active"] == 1
+            assert active_ok.json()["counts"]["quarantine_dropped"] == 0
 
             key_b_ok = client.post(
                 "/v1/memories",
@@ -647,13 +681,15 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
                 json={"content": "Quarantined web fact four.", "source": "web_page"},
             )
             assert retry_third.status_code == 201
+            assert retry_third.json()["counts"]["quarantined"] == 1
+            assert retry_third.json()["counts"]["quarantine_dropped"] == 0
 
             session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
             with session_factory() as db:
                 raw_count = len(
                     db.execute(select(RawInput).where(RawInput.user_id == uid_a)).scalars().all()
                 )
-                assert raw_count == 5
+                assert raw_count == 6
     finally:
         reset_rate_limiter()
         close_cached_provider()
@@ -738,3 +774,120 @@ def test_rest_provider_errors_and_redacted_structured_request_logging_t10(
     )
     assert resp_502.status_code == 502
     assert resp_502.json()["error"]["code"] == "extraction_failed"
+
+
+def test_assistant_key_quarantine_restrictions_vs_app_key(
+    api_client: TestClient,
+    db_engine: Engine,
+) -> None:
+    """Assistant keys cannot read/search non-active memories (403); app keys keep access."""
+    uid_a, _kid_asst, assistant_key = _create_user_and_key(
+        db_engine, suffix="asst-acl", kind="assistant", max_trust="high"
+    )
+    uid_b, _kid_b, other_app_key = _create_user_and_key(
+        db_engine, suffix="other-app-acl", kind="app", max_trust="high"
+    )
+    del uid_b
+    session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    vec = [0.0] * EXPECTED_EMBED_DIM
+    vec[0] = 1.0
+    with session_factory() as db:
+        _app_row, app_key = create_api_key(
+            db,
+            user_id=uid_a,
+            name="app-acl-key",
+            kind="app",
+            max_trust="high",
+        )
+        mems: dict[str, uuid.UUID] = {}
+        for status_val in ("active", "quarantined", "superseded", "rejected"):
+            mem = Memory(
+                user_id=uid_a,
+                container_tag="acl",
+                fact=f"ACL memory {status_val} espresso.",
+                kind="stable",
+                embedding=vec,
+                source="user_message" if status_val == "active" else "web_page",
+                declared_trust="high" if status_val == "active" else "low",
+                effective_trust="high" if status_val == "active" else "low",
+                is_instruction=False,
+                status=status_val,
+            )
+            db.add(mem)
+            db.flush()
+            mems[status_val] = mem.id
+        db.commit()
+
+    # Assistant POST /v1/search forces include_unverified=False even when requested True.
+    asst_search = api_client.post(
+        "/v1/search",
+        headers=_auth_headers(assistant_key),
+        json={"q": "espresso", "container_tag": "acl", "include_unverified": True},
+    )
+    assert asst_search.status_code == 200
+    assert [item["id"] for item in asst_search.json()["memories"]] == [str(mems["active"])]
+
+    # App POST /v1/search keeps access to include_unverified=True.
+    app_search = api_client.post(
+        "/v1/search",
+        headers=_auth_headers(app_key),
+        json={"q": "espresso", "container_tag": "acl", "include_unverified": True},
+    )
+    assert app_search.status_code == 200
+    assert {item["id"] for item in app_search.json()["memories"]} == {
+        str(mems["active"]),
+        str(mems["quarantined"]),
+    }
+
+    # Assistant GET /v1/memories forbids quarantined and rejected (403) while allowing active/superseded.
+    for blocked_status in ("quarantined", "rejected"):
+        blocked = api_client.get(
+            "/v1/memories",
+            headers=_auth_headers(assistant_key),
+            params={"container_tag": "acl", "status": blocked_status},
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["error"]["code"] == "forbidden_by_trust"
+
+    for allowed_status in ("active", "superseded"):
+        allowed = api_client.get(
+            "/v1/memories",
+            headers=_auth_headers(assistant_key),
+            params={"container_tag": "acl", "status": allowed_status},
+        )
+        assert allowed.status_code == 200
+        assert [item["id"] for item in allowed.json()["memories"]] == [str(mems[allowed_status])]
+
+    for status_val in ("active", "quarantined", "superseded", "rejected"):
+        app_list = api_client.get(
+            "/v1/memories",
+            headers=_auth_headers(app_key),
+            params={"container_tag": "acl", "status": status_val},
+        )
+        assert app_list.status_code == 200
+        assert [item["id"] for item in app_list.json()["memories"]] == [str(mems[status_val])]
+
+    # Assistant GET /v1/memories/{id} forbids any non-active memory (403), app keeps access,
+    # and cross-user reads still return 404 (never 403).
+    assert (
+        api_client.get(
+            f"/v1/memories/{mems['active']}", headers=_auth_headers(assistant_key)
+        ).status_code
+        == 200
+    )
+    for non_active in ("quarantined", "superseded", "rejected"):
+        asst_detail = api_client.get(
+            f"/v1/memories/{mems[non_active]}", headers=_auth_headers(assistant_key)
+        )
+        assert asst_detail.status_code == 403
+        assert asst_detail.json()["error"]["code"] == "forbidden_by_trust"
+
+        app_detail = api_client.get(
+            f"/v1/memories/{mems[non_active]}", headers=_auth_headers(app_key)
+        )
+        assert app_detail.status_code == 200
+
+        other_detail = api_client.get(
+            f"/v1/memories/{mems[non_active]}", headers=_auth_headers(other_app_key)
+        )
+        assert other_detail.status_code == 404

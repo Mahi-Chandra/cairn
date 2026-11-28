@@ -8,7 +8,7 @@ Local, inspectable long-term memory layer for AI assistants.
 - **Python 3.12** managed with `uv`.
 - **Ollama** (or `LLM_PROVIDER=fake` for offline development and tests).
 
-## MCP Client Configuration (Unverified Against Live Clients)
+## MCP Client Configuration
 
 Start Cairn on the default port (`8787`, matching `BASE_URL=http://localhost:8787` in `.env.example`):
 
@@ -22,9 +22,9 @@ Create a dev API key (defaults to `--max-trust medium`; keys use the `ck_` prefi
 cd server && uv run python -m scripts.create_key --email you@example.com
 ```
 
-> **Note:** The Cursor and Claude Desktop configuration snippets below have not been tested against live Cursor or Claude Desktop client apps. Cairn's `/mcp` endpoint is tested end-to-end against `uvicorn` using the official Python `mcp` client SDK.
+> **Verification status:** Neither the Cursor nor the Claude Desktop client config snippet below was tested against live Cursor or Claude Desktop apps. The `/mcp` server itself was tested end-to-end against `uvicorn` using the official Python `mcp` SDK client (`ClientSession` + `streamable_http_client`).
 
-### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
+### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`, not tested in live Cursor)
 
 ```json
 {
@@ -39,7 +39,7 @@ cd server && uv run python -m scripts.create_key --email you@example.com
 }
 ```
 
-### Claude Desktop (`claude_desktop_config.json`)
+### Claude Desktop (`claude_desktop_config.json`, `mcp-remote` pattern, not tested in live Claude Desktop)
 
 ```json
 {
@@ -51,10 +51,10 @@ cd server && uv run python -m scripts.create_key --email you@example.com
         "mcp-remote",
         "http://127.0.0.1:8787/mcp",
         "--header",
-        "Authorization: Bearer ${CAIRN_API_KEY}"
+        "Authorization:${AUTH_HEADER}"
       ],
       "env": {
-        "CAIRN_API_KEY": "ck_your_api_key_here"
+        "AUTH_HEADER": "Bearer ck_your_api_key_here"
       }
     }
   }

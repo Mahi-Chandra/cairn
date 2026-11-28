@@ -2,6 +2,7 @@
 
 from functools import lru_cache
 from typing import Literal, Self
+from urllib.parse import urlparse
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,12 +30,8 @@ class Settings(BaseSettings):
     KEY_PREFIX: str = "ck"
     PRODUCT_NAME: str = "Cairn"
     S1_SIMILARITY_THRESHOLD: float = Field(default=0.80, ge=0.0, le=1.0)
-    MCP_ALLOWED_HOSTS: list[str] = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
-    MCP_ALLOWED_ORIGINS: list[str] = [
-        "http://127.0.0.1:*",
-        "http://localhost:*",
-        "http://[::1]:*",
-    ]
+    MCP_ALLOWED_HOSTS: list[str] = []
+    MCP_ALLOWED_ORIGINS: list[str] = []
     MAX_REQUEST_BODY_BYTES: int = Field(default=256 * 1024, ge=1)
     RATE_LIMIT_REQUESTS_PER_MINUTE: int = Field(default=60, ge=0)
     MAX_QUARANTINED_PER_KEY: int = Field(default=100, ge=1)
@@ -51,6 +48,30 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Return cached application settings instance."""
     return Settings()
+
+
+def get_mcp_allowed_hosts_and_origins(settings: Settings) -> tuple[list[str], list[str]]:
+    """Derive MCP allowed Host and Origin entries from BASE_URL plus any configured extras."""
+    hosts: list[str] = []
+    origins: list[str] = []
+    parsed = urlparse(settings.BASE_URL.strip())
+    if parsed.netloc:
+        hosts.append(parsed.netloc)
+        if parsed.port is None and parsed.hostname:
+            hosts.append(f"{parsed.hostname}:*")
+        if parsed.scheme:
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            origins.append(origin)
+            if parsed.port is None and parsed.hostname:
+                origins.append(f"{parsed.scheme}://{parsed.hostname}:*")
+
+    for extra_host in settings.MCP_ALLOWED_HOSTS:
+        if extra_host not in hosts:
+            hosts.append(extra_host)
+    for extra_origin in settings.MCP_ALLOWED_ORIGINS:
+        if extra_origin not in origins:
+            origins.append(extra_origin)
+    return hosts, origins
 
 
 def validate_startup_settings(settings: Settings) -> None:

@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from app.auth.keys import Principal
 from app.errors import ForbiddenByTrustError, InvalidRequestError, NotFoundError
 from app.memory.pipeline import ingest_memories
-from app.memory.policy import MemoryStatus, SourceType, TrustLevel, can_key_forget
+from app.memory.policy import KeyKind, MemoryStatus, SourceType, TrustLevel, can_key_forget
 from app.memory.schemas import (
     CONTAINER_TAG_RE,
     DEFAULT_LIST_LIMIT,
@@ -129,6 +129,9 @@ def search_memories(
     now: datetime | None = None,
 ) -> SearchResult:
     """Run hybrid memory search scoped to the authenticated principal's user_id (Rule T11)."""
+    effective_include_unverified = (
+        False if principal.key_kind == "assistant" else include_unverified
+    )
     return _search_memories(
         db,
         provider=provider,
@@ -136,7 +139,7 @@ def search_memories(
         q=q,
         container_tag=container_tag,
         limit=limit,
-        include_unverified=include_unverified,
+        include_unverified=effective_include_unverified,
         now=now,
     )
 
@@ -261,12 +264,15 @@ def list_memories(
     status: str = "active",
     limit: int = DEFAULT_LIST_LIMIT,
     cursor: str | None = None,
+    key_kind: KeyKind | None = None,
 ) -> MemoryListResult:
     """Return user/container/status-scoped memories ordered newest-first with keyset cursor."""
     if CONTAINER_TAG_RE.fullmatch(container_tag) is None:
         raise InvalidRequestError("Invalid container_tag.")
     if status not in MEMORY_STATUSES:
         raise InvalidRequestError("Invalid memory status filter.")
+    if key_kind == "assistant" and status in ("quarantined", "rejected"):
+        raise ForbiddenByTrustError("Assistant keys cannot list quarantined or rejected memories.")
     if isinstance(limit, bool) or limit < 1 or limit > MAX_LIST_LIMIT:
         raise InvalidRequestError(f"limit must be between 1 and {MAX_LIST_LIMIT}.")
 
@@ -307,9 +313,12 @@ def get_memory_detail(
     *,
     user_id: uuid.UUID,
     memory_id: uuid.UUID,
+    key_kind: KeyKind | None = None,
 ) -> MemoryDetailResult:
     """Return one user-owned memory and its chronological audit events (T10, T11)."""
     memory = _load_user_memory(db, user_id=user_id, memory_id=memory_id)
+    if key_kind == "assistant" and memory.status != "active":
+        raise ForbiddenByTrustError("Assistant keys can only access active memory details.")
     event_rows = list(
         db.execute(
             select(MemoryEvent)

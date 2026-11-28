@@ -188,7 +188,7 @@ def test_search_excludes_quarantined_by_default_and_labels_unverified_t4_t9(
     db_session: Session,
 ) -> None:
     """T4 & T9: Quarantined facts are hidden by default and labelled unverified when requested."""
-    principal = _create_user_and_principal(db_session, suffix="t4t9")
+    principal = _create_user_and_principal(db_session, kind="app", suffix="t4t9")
     provider = FakeProvider()
     vec = provider.embed(["User prefers zephyr keyboard layout"])[0]
 
@@ -356,7 +356,7 @@ def test_search_and_profile_scoped_by_user_and_container_t11(db_session: Session
 
 def test_search_rrf_trust_recency_and_why_math(db_session: Session) -> None:
     """Verify exact RRF, trust weight, recency decay/clamp, limit, and validation rules."""
-    principal = _create_user_and_principal(db_session, suffix="math")
+    principal = _create_user_and_principal(db_session, kind="app", suffix="math")
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
     provider = SpyProvider(embed_fn=lambda texts: [_cosine_vector(1.0) for _ in texts])
 

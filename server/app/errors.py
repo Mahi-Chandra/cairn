@@ -131,8 +131,11 @@ def error_response(
 ) -> JSONResponse:
     """Build a JSONResponse matching the standard Cairn error envelope."""
     merged_headers: dict[str, str] = dict(headers) if headers is not None else {}
-    if status_code == 401 and "www-authenticate" not in {k.lower() for k in merged_headers}:
+    lower_keys = {k.lower() for k in merged_headers}
+    if status_code == 401 and "www-authenticate" not in lower_keys:
         merged_headers["WWW-Authenticate"] = "Bearer"
+    if status_code == 429 and "retry-after" not in lower_keys:
+        merged_headers["Retry-After"] = "60"
     return JSONResponse(
         status_code=status_code,
         content={"error": {"code": code, "message": message}},

@@ -15,7 +15,7 @@ from mcp_types import CallToolResult, InputRequiredResult
 from pydantic import ValidationError
 from starlette.applications import Starlette
 
-from app.config import Settings, get_settings
+from app.config import Settings, get_mcp_allowed_hosts_and_origins, get_settings
 from app.errors import CairnError
 from app.mcp_server.auth import mcp_tool_session
 from app.memory import service
@@ -57,10 +57,10 @@ _WHITESPACE_RUN_RE = re.compile(r"\s+")
 
 
 def _escape_memory_text(text: str) -> str:
-    """Strip Unicode Cf chars, collapse whitespace to single spaces, and escape '<'."""
+    """Strip Unicode Cf chars, collapse whitespace, escape '<', and replace '['/']'."""
     without_cf = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     collapsed = _WHITESPACE_RUN_RE.sub(" ", without_cf).strip()
-    return collapsed.replace("<", "&lt;")
+    return collapsed.replace("<", "&lt;").replace("[", "(").replace("]", ")")
 
 
 def _item_trust(item: DisplayMemoryItem) -> str:
@@ -120,6 +120,8 @@ def format_add_memory_result(result: AddMemoryResult) -> str:
         f"quarantined={result.counts.quarantined} "
         f"duplicates={result.counts.duplicates} "
         f"dropped={result.counts.dropped} "
+        f"quarantine_dropped={result.counts.quarantine_dropped} "
+        f"judge_skipped={result.counts.judge_skipped} "
         f"truncated={str(result.truncated).lower()})."
     )
     lines = [summary]
@@ -320,10 +322,11 @@ def create_mcp_http_app(
     if cfg.ENV == "dev":
         transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     else:
+        allowed_hosts, allowed_origins = get_mcp_allowed_hosts_and_origins(cfg)
         transport_security = TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
-            allowed_hosts=list(cfg.MCP_ALLOWED_HOSTS),
-            allowed_origins=list(cfg.MCP_ALLOWED_ORIGINS),
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
         )
     return mcp_server.streamable_http_app(
         streamable_http_path="/mcp",

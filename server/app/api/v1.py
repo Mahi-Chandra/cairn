@@ -91,6 +91,7 @@ def list_memories_route(
         status=status,
         limit=limit,
         cursor=cursor,
+        key_kind=principal.key_kind,
     )
 
 
@@ -105,6 +106,7 @@ def get_memory_detail_route(
         db,
         user_id=principal.user_id,
         memory_id=memory_id,
+        key_kind=principal.key_kind,
     )
 
 
