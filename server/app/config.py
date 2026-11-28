@@ -1,12 +1,13 @@
 """Application configuration and startup validation."""
 
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 EXPECTED_EMBED_DIM = 768
+PLACEHOLDER_SESSION_SECRET = "replace-with-a-random-secret-at-least-32-chars"
 
 
 class Settings(BaseSettings):
@@ -27,6 +28,13 @@ class Settings(BaseSettings):
     EXTRACT_MODEL: str = "llama3.2"
     KEY_PREFIX: str = "ck"
     PRODUCT_NAME: str = "Cairn"
+
+    @model_validator(mode="after")
+    def reject_placeholder_secret_in_prod(self) -> Self:
+        """Reject the .env.example placeholder SESSION_SECRET when ENV is prod."""
+        if self.ENV == "prod" and self.SESSION_SECRET == PLACEHOLDER_SESSION_SECRET:
+            raise ValueError("SESSION_SECRET must not use the .env.example placeholder in prod.")
+        return self
 
 
 @lru_cache
