@@ -1,6 +1,6 @@
 # Cairn
 
-Local, inspectable long-term memory layer for AI assistants.
+Local, inspectable long term memory layer for AI assistants.
 
 Cairn **reduces** memory poisoning through defense in depth: new assistant API keys default to `max_trust=low` (quarantining all writes for human review), while opt-in `medium` ("trusted mode") keys rely on source labels, chunk-level instruction tainting, and heuristics. Local model extraction makes mistakes, heuristics cannot detect plain declarative falsehoods, and quarantine will block legitimate writes (100% on `low`-ceiling keys by design, plus phrasing like `"Remember that ..."` on `medium`).
 
