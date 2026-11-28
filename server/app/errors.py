@@ -1,13 +1,16 @@
 """Domain exceptions and FastAPI JSON error-envelope handlers."""
 
 import logging
+from collections.abc import Mapping
 from contextvars import ContextVar
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.config import get_settings
 from app.providers.base import ExtractionFailedError, LLMUnavailableError, ProviderError
 
 logger = logging.getLogger(__name__)
@@ -21,6 +24,7 @@ _HTTP_ERROR_CODES: dict[int, str] = {
     403: "forbidden_by_trust",
     404: "not_found",
     413: "too_large",
+    429: "rate_limited",
 }
 
 
@@ -96,12 +100,116 @@ class TooLargeError(CairnError):
         super().__init__(message)
 
 
-def error_response(status_code: int, code: str, message: str) -> JSONResponse:
+class RateLimitedError(CairnError):
+    """Raised when an API key exceeds its per-minute request limit."""
+
+    status_code: int = 429
+    code: str = "rate_limited"
+
+    def __init__(self, message: str = "Rate limit exceeded.") -> None:
+        super().__init__(message)
+
+
+class QuotaExceededError(CairnError):
+    """Raised when an API key reaches its maximum allowed quarantined facts."""
+
+    status_code: int = 429
+    code: str = "quota_exceeded"
+
+    def __init__(
+        self, message: str = "Quarantined memory quota exceeded for this API key."
+    ) -> None:
+        super().__init__(message)
+
+
+def error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
     """Build a JSONResponse matching the standard Cairn error envelope."""
+    merged_headers: dict[str, str] = dict(headers) if headers is not None else {}
+    if status_code == 401 and "www-authenticate" not in {k.lower() for k in merged_headers}:
+        merged_headers["WWW-Authenticate"] = "Bearer"
     return JSONResponse(
         status_code=status_code,
         content={"error": {"code": code, "message": message}},
+        headers=merged_headers or None,
     )
+
+
+class _BodyTooLargeError(Exception):
+    """Internal sentinel raised when streamed request bytes exceed the byte cap."""
+
+
+class RequestBodyLimitMiddleware:
+    """ASGI middleware enforcing a hard HTTP request body byte cap across REST and /mcp."""
+
+    def __init__(self, app: ASGIApp, max_body_bytes: int | None = None) -> None:
+        """Store wrapped ASGI app and optional override byte limit."""
+        self.app = app
+        self._max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Reject requests whose Content-Length or streamed body exceeds MAX_REQUEST_BODY_BYTES."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        max_bytes = (
+            self._max_body_bytes
+            if self._max_body_bytes is not None
+            else get_settings().MAX_REQUEST_BODY_BYTES
+        )
+
+        for raw_name, raw_value in scope.get("headers", ()):
+            if raw_name.lower() == b"content-length":
+                try:
+                    declared_length = int(raw_value.decode("ascii").strip())
+                except ValueError:
+                    break
+                if declared_length > max_bytes:
+                    response = error_response(
+                        413,
+                        "too_large",
+                        "Request body exceeds maximum allowed size.",
+                    )
+                    await response(scope, receive, send)
+                    return
+                break
+
+        bytes_seen = 0
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal bytes_seen
+            message = await receive()
+            if message.get("type") == "http.request":
+                chunk = message.get("body", b"")
+                if isinstance(chunk, bytes | bytearray):
+                    bytes_seen += len(chunk)
+                if bytes_seen > max_bytes:
+                    raise _BodyTooLargeError()
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLargeError:
+            if not response_started:
+                response = error_response(
+                    413,
+                    "too_large",
+                    "Request body exceeds maximum allowed size.",
+                )
+                await response(scope, receive, send)
 
 
 def _format_validation_error(exc: RequestValidationError) -> str:

@@ -35,6 +35,9 @@ class Settings(BaseSettings):
         "http://localhost:*",
         "http://[::1]:*",
     ]
+    MAX_REQUEST_BODY_BYTES: int = Field(default=256 * 1024, ge=1)
+    RATE_LIMIT_REQUESTS_PER_MINUTE: int = Field(default=60, ge=0)
+    MAX_QUARANTINED_PER_KEY: int = Field(default=100, ge=1)
 
     @model_validator(mode="after")
     def reject_placeholder_secret_in_prod(self) -> Self:

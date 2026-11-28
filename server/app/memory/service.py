@@ -1,10 +1,12 @@
 """High-level memory business-logic service called by API routes, MCP tools, and console."""
 
+import base64
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.auth.keys import Principal
@@ -13,16 +15,22 @@ from app.memory.pipeline import ingest_memories
 from app.memory.policy import MemoryStatus, SourceType, TrustLevel, can_key_forget
 from app.memory.schemas import (
     CONTAINER_TAG_RE,
+    DEFAULT_LIST_LIMIT,
     DEFAULT_SEARCH_LIMIT,
+    MAX_LIST_LIMIT,
     PROFILE_DYNAMIC_DAYS,
     PROFILE_ITEM_LIMIT,
     AddMemoryResult,
+    MemoryDetailResult,
+    MemoryEventItem,
+    MemoryListItem,
+    MemoryListResult,
     ProfileMemoryItem,
     ProfileResult,
     SearchResult,
 )
 from app.memory.search import search_memories as _search_memories
-from app.models import Memory, MemoryEvent
+from app.models import MEMORY_STATUSES, Memory, MemoryEvent
 from app.providers.base import FactKind, LLMProvider
 
 
@@ -188,4 +196,130 @@ def get_profile(
     return ProfileResult(
         static=[_to_profile_item(row) for row in static_rows],
         dynamic=[_to_profile_item(row) for row in dynamic_rows],
+    )
+
+
+def _to_memory_list_item(row: Memory) -> MemoryListItem:
+    """Map a Memory ORM row to MemoryListItem with T9 trust/source/status/unverified fields."""
+    return MemoryListItem(
+        id=row.id,
+        fact=row.fact,
+        kind=cast(FactKind, row.kind),
+        source=cast(SourceType, row.source),
+        trust=cast(TrustLevel, row.effective_trust),
+        status=cast(MemoryStatus, row.status),
+        unverified=(row.status == "quarantined"),
+        is_instruction=row.is_instruction,
+        corroboration_count=row.corroboration_count,
+        superseded_by=row.superseded_by,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def encode_memory_cursor(created_at: datetime, memory_id: uuid.UUID) -> str:
+    """Encode a keyset (created_at, id) pagination cursor as opaque URL-safe base64."""
+    utc_dt = (
+        created_at.replace(tzinfo=UTC) if created_at.tzinfo is None else created_at.astimezone(UTC)
+    )
+    payload = json.dumps(
+        {"ts": utc_dt.isoformat(), "id": str(memory_id)},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_memory_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+    """Decode and validate an opaque keyset pagination cursor."""
+    if not cursor or len(cursor) > 512:
+        raise InvalidRequestError("Invalid pagination cursor.")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise InvalidRequestError("Invalid pagination cursor.")
+        raw_ts = parsed.get("ts")
+        raw_id = parsed.get("id")
+        if not isinstance(raw_ts, str) or not isinstance(raw_id, str):
+            raise InvalidRequestError("Invalid pagination cursor.")
+        ts = datetime.fromisoformat(raw_ts)
+        utc_ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
+        mem_id = uuid.UUID(raw_id)
+    except InvalidRequestError:
+        raise
+    except (ValueError, UnicodeDecodeError):
+        raise InvalidRequestError("Invalid pagination cursor.") from None
+    return utc_ts, mem_id
+
+
+def list_memories(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    container_tag: str = "default",
+    status: str = "active",
+    limit: int = DEFAULT_LIST_LIMIT,
+    cursor: str | None = None,
+) -> MemoryListResult:
+    """Return user/container/status-scoped memories ordered newest-first with keyset cursor."""
+    if CONTAINER_TAG_RE.fullmatch(container_tag) is None:
+        raise InvalidRequestError("Invalid container_tag.")
+    if status not in MEMORY_STATUSES:
+        raise InvalidRequestError("Invalid memory status filter.")
+    if isinstance(limit, bool) or limit < 1 or limit > MAX_LIST_LIMIT:
+        raise InvalidRequestError(f"limit must be between 1 and {MAX_LIST_LIMIT}.")
+
+    stmt = select(Memory).where(
+        Memory.user_id == user_id,
+        Memory.container_tag == container_tag,
+        Memory.status == status,
+    )
+    if cursor is not None:
+        cursor_ts, cursor_id = decode_memory_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                Memory.created_at < cursor_ts,
+                (Memory.created_at == cursor_ts) & (Memory.id < cursor_id),
+            )
+        )
+
+    rows = list(
+        db.execute(stmt.order_by(Memory.created_at.desc(), Memory.id.desc()).limit(limit + 1))
+        .scalars()
+        .all()
+    )
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    next_cursor = (
+        encode_memory_cursor(page_rows[-1].created_at, page_rows[-1].id)
+        if has_more and page_rows
+        else None
+    )
+    return MemoryListResult(
+        memories=[_to_memory_list_item(row) for row in page_rows],
+        next_cursor=next_cursor,
+    )
+
+
+def get_memory_detail(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+) -> MemoryDetailResult:
+    """Return one user-owned memory and its chronological audit events (T10, T11)."""
+    memory = _load_user_memory(db, user_id=user_id, memory_id=memory_id)
+    event_rows = list(
+        db.execute(
+            select(MemoryEvent)
+            .where(MemoryEvent.user_id == user_id, MemoryEvent.memory_id == memory.id)
+            .order_by(MemoryEvent.created_at.asc(), MemoryEvent.id.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return MemoryDetailResult(
+        memory=_to_memory_list_item(memory),
+        events=[MemoryEventItem.model_validate(evt) for evt in event_rows],
     )

@@ -1,18 +1,67 @@
-"""FastAPI application entrypoint, health endpoint, and MCP Streamable HTTP mount."""
+"""FastAPI application entrypoint, middleware, REST v1 routes, and MCP mount."""
 
+import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from mcp.server.mcpserver import MCPServer
 from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.api.v1 import router as v1_router
+from app.auth.rate_limit import reset_rate_limiter
 from app.config import get_settings, validate_startup_settings
 from app.db import get_engine, verify_pgvector_version
-from app.errors import register_exception_handlers
+from app.errors import RequestBodyLimitMiddleware, register_exception_handlers
 from app.mcp_server.auth import MCPBearerAuthMiddleware
 from app.mcp_server.server import create_mcp_http_app, create_mcp_server
 from app.providers.factory import close_cached_provider, get_cached_provider
+
+logger = logging.getLogger("app.request")
+
+
+class RequestLoggingMiddleware:
+    """Emit one redacted structured log line per HTTP request without body or auth headers."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        """Store wrapped ASGI application."""
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Log method, path, HTTP status, key_id, and duration_ms on completion."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        start = time.perf_counter()
+        status_code: int | None = None
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal status_code
+            if message.get("type") == "http.response.start":
+                raw_status = message.get("status")
+                if isinstance(raw_status, int):
+                    status_code = raw_status
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracked_send)
+        finally:
+            duration_ms = (time.perf_counter() - start) * 1000.0
+            state = scope.get("state")
+            key_id = state.get("cairn_key_id") if isinstance(state, dict) else None
+            method = scope.get("method", "-")
+            path = scope.get("path", "-")
+            logger.info(
+                "http_request method=%s path=%s status=%d key_id=%s duration_ms=%.2f",
+                method,
+                path,
+                status_code if status_code is not None else 500,
+                key_id if isinstance(key_id, str) and key_id else "-",
+                duration_ms,
+            )
 
 
 @asynccontextmanager
@@ -22,12 +71,13 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     validate_startup_settings(settings)
     verify_pgvector_version(get_engine())
     get_cached_provider()
-    mcp_server: MCPServer = application.state.mcp_server
+    mcp_server: MCPServer[object] = application.state.mcp_server
     try:
         async with mcp_server.session_manager.run():
             yield
     finally:
         close_cached_provider()
+        reset_rate_limiter()
 
 
 def _mount_mcp(application: FastAPI) -> None:
@@ -51,7 +101,12 @@ def create_app() -> FastAPI:
     settings = get_settings()
     application = FastAPI(title=settings.PRODUCT_NAME, lifespan=lifespan)
     register_exception_handlers(application)
+    application.include_router(v1_router)
     _mount_mcp(application)
+
+    # Registration order matters in Starlette: last-added runs outermost.
+    application.add_middleware(RequestBodyLimitMiddleware)
+    application.add_middleware(RequestLoggingMiddleware)
 
     @application.get("/healthz")
     def healthz() -> dict[str, str]:

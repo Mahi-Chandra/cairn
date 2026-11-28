@@ -6,12 +6,12 @@ import uuid
 from datetime import UTC, datetime
 from typing import Literal, cast
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.auth.keys import Principal
 from app.config import get_settings
-from app.errors import InvalidRequestError, TooLargeError
+from app.errors import InvalidRequestError, QuotaExceededError, TooLargeError
 from app.memory.policy import (
     SOURCE_TRUST,
     TRUST_ORDER,
@@ -121,6 +121,27 @@ def acquire_container_lock(db: Session, user_id: uuid.UUID, container_tag: str) 
     db.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": lock_key})
 
 
+def _enforce_quarantine_quota(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    created_by_key_id: uuid.UUID | None,
+) -> None:
+    """Reject additional quarantined inserts once a key reaches MAX_QUARANTINED_PER_KEY."""
+    if created_by_key_id is None:
+        return
+    max_quarantined = get_settings().MAX_QUARANTINED_PER_KEY
+    current_count = db.execute(
+        select(func.count(Memory.id)).where(
+            Memory.user_id == user_id,
+            Memory.created_by_key_id == created_by_key_id,
+            Memory.status == "quarantined",
+        )
+    ).scalar_one()
+    if int(current_count) >= max_quarantined:
+        raise QuotaExceededError("Quarantined memory quota exceeded for this API key.")
+
+
 def find_supersession_candidates(
     db: Session,
     user_id: uuid.UUID,
@@ -220,6 +241,11 @@ def resolve_and_store_active_fact(
             for cand in contradicting_candidates
         )
         if respect_trust_comparison and has_higher_trust_existing:
+            _enforce_quarantine_quota(
+                db,
+                user_id=user_id,
+                created_by_key_id=created_by_key_id,
+            )
             quarantined_mem = Memory(
                 user_id=user_id,
                 container_tag=container_tag,
@@ -442,6 +468,11 @@ def ingest_memories(
 
             if initial_status == "quarantined":
                 # T5: Quarantined facts skip S1-S3 completely.
+                _enforce_quarantine_quota(
+                    db,
+                    user_id=principal.user_id,
+                    created_by_key_id=principal.key_id,
+                )
                 quarantined_mem = Memory(
                     user_id=principal.user_id,
                     container_tag=container_tag,

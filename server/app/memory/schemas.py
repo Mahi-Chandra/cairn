@@ -20,6 +20,8 @@ MAX_FACTS_PER_ADD = 20
 MAX_CHUNK_CHARS = 4_000
 MAX_SEARCH_LIMIT = 50
 DEFAULT_SEARCH_LIMIT = 10
+DEFAULT_LIST_LIMIT = 20
+MAX_LIST_LIMIT = 100
 PROFILE_ITEM_LIMIT = 20
 PROFILE_DYNAMIC_DAYS = 30
 
@@ -177,3 +179,34 @@ class ProfileResult(BaseModel):
 
     static: list[ProfileMemoryItem]
     dynamic: list[ProfileMemoryItem]
+
+
+class MemoryListItem(BaseModel):
+    """Serialized memory item returned by list and detail endpoints with T9 labelling."""
+
+    id: uuid.UUID
+    fact: str
+    kind: FactKind
+    source: SourceType
+    trust: TrustLevel
+    status: MemoryStatus
+    unverified: bool
+    is_instruction: bool = False
+    corroboration_count: int = 0
+    superseded_by: uuid.UUID | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class MemoryListResult(BaseModel):
+    """Cursor-paginated list of user-scoped memories."""
+
+    memories: list[MemoryListItem]
+    next_cursor: str | None = None
+
+
+class MemoryDetailResult(BaseModel):
+    """Single memory record paired with its content-free audit event history."""
+
+    memory: MemoryListItem
+    events: list[MemoryEventItem]

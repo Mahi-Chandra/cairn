@@ -45,6 +45,8 @@ _FIXED_ERROR_MESSAGES: dict[str, str] = {
     "unauthorized": "unauthorized: Authentication failed.",
     "forbidden_by_trust": "forbidden_by_trust: API key trust ceiling does not permit this operation.",
     "not_found": "not_found: Memory not found.",
+    "rate_limited": "rate_limited: Rate limit exceeded.",
+    "quota_exceeded": "quota_exceeded: Quarantined memory quota exceeded for this API key.",
     "llm_unavailable": "llm_unavailable: Language model provider is unavailable.",
     "extraction_failed": "extraction_failed: Memory extraction failed.",
     "internal_error": "internal_error: Internal server error.",

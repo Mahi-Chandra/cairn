@@ -9,8 +9,9 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.auth.keys import UNIFORM_UNAUTHORIZED_MESSAGE, Principal, authenticate_api_key
+from app.auth.rate_limit import check_key_rate_limit
 from app.db import get_session_factory
-from app.errors import UnauthorizedError
+from app.errors import RateLimitedError, UnauthorizedError
 
 
 def resolve_authorization_header(headers: Mapping[str, str] | None) -> str | None:
@@ -74,14 +75,36 @@ class MCPBearerAuthMiddleware:
 
         headers_dict = _asgi_headers_to_dict(scope)
         try:
-            await anyio.to_thread.run_sync(authenticate_mcp_headers, headers_dict)
+            principal = await anyio.to_thread.run_sync(authenticate_mcp_headers, headers_dict)
         except UnauthorizedError:
             response = JSONResponse(
                 status_code=401,
+                headers={"WWW-Authenticate": "Bearer"},
                 content={
                     "error": {
                         "code": "unauthorized",
                         "message": UNIFORM_UNAUTHORIZED_MESSAGE,
+                    }
+                },
+            )
+            await response(scope, receive, send)
+            return
+
+        state = scope.get("state")
+        if not isinstance(state, dict):
+            state = {}
+            scope["state"] = state
+        state["cairn_key_id"] = str(principal.key_id)
+
+        try:
+            check_key_rate_limit(principal.key_id)
+        except RateLimitedError as exc:
+            response = JSONResponse(
+                status_code=429,
+                content={
+                    "error": {
+                        "code": exc.code,
+                        "message": exc.message,
                     }
                 },
             )
