@@ -1,0 +1,88 @@
+"""Bearer API key authentication middleware and per-call session helpers for MCP."""
+
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+
+import anyio
+from sqlalchemy.orm import Session
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from app.auth.keys import UNIFORM_UNAUTHORIZED_MESSAGE, Principal, authenticate_api_key
+from app.db import get_session_factory
+from app.errors import UnauthorizedError
+
+
+def resolve_authorization_header(headers: Mapping[str, str] | None) -> str | None:
+    """Return the Authorization header value using case-insensitive lookup, or None."""
+    if headers is None:
+        return None
+    for key, value in headers.items():
+        if key.lower() == "authorization":
+            return value
+    return None
+
+
+@contextmanager
+def mcp_tool_session(headers: Mapping[str, str] | None) -> Iterator[tuple[Session, Principal]]:
+    """Open a fresh sync DB session, authenticate Bearer headers, and manage rollback/close."""
+    db = get_session_factory()()
+    try:
+        principal = authenticate_api_key(db, resolve_authorization_header(headers))
+        yield db, principal
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def authenticate_mcp_headers(headers: Mapping[str, str] | None) -> Principal:
+    """Authenticate an MCP HTTP request's headers using a short-lived sync DB session."""
+    with mcp_tool_session(headers) as (_db, principal):
+        return principal
+
+
+def _asgi_headers_to_dict(scope: Scope) -> dict[str, str]:
+    """Decode raw ASGI header pairs into a lowercase-keyed dictionary."""
+    headers: dict[str, str] = {}
+    for raw_name, raw_value in scope.get("headers", ()):
+        name = raw_name.decode("latin-1").lower()
+        value = raw_value.decode("latin-1")
+        if name in headers:
+            headers[name] = f"{headers[name]}, {value}"
+        else:
+            headers[name] = value
+    return headers
+
+
+class MCPBearerAuthMiddleware:
+    """ASGI middleware enforcing Bearer API key auth before requests reach MCP."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        """Store the wrapped ASGI application."""
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Authenticate HTTP requests via Bearer API key or return a uniform 401 JSON error."""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers_dict = _asgi_headers_to_dict(scope)
+        try:
+            await anyio.to_thread.run_sync(authenticate_mcp_headers, headers_dict)
+        except UnauthorizedError:
+            response = JSONResponse(
+                status_code=401,
+                content={
+                    "error": {
+                        "code": "unauthorized",
+                        "message": UNIFORM_UNAUTHORIZED_MESSAGE,
+                    }
+                },
+            )
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
