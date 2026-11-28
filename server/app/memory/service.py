@@ -3,16 +3,28 @@
 import base64
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
-from app.auth.keys import Principal
+from app.auth.keys import Principal, create_api_key
 from app.errors import ForbiddenByTrustError, InvalidRequestError, NotFoundError
-from app.memory.pipeline import ingest_memories
-from app.memory.policy import KeyKind, MemoryStatus, SourceType, TrustLevel, can_key_forget
+from app.memory.pipeline import (
+    acquire_container_lock,
+    ingest_memories,
+    resolve_and_store_active_fact,
+)
+from app.memory.policy import (
+    TRUST_ORDER,
+    KeyKind,
+    MemoryStatus,
+    SourceType,
+    TrustLevel,
+    can_key_forget,
+)
 from app.memory.schemas import (
     CONTAINER_TAG_RE,
     DEFAULT_LIST_LIMIT,
@@ -30,7 +42,7 @@ from app.memory.schemas import (
     SearchResult,
 )
 from app.memory.search import search_memories as _search_memories
-from app.models import MEMORY_STATUSES, Memory, MemoryEvent
+from app.models import KEY_KINDS, MEMORY_STATUSES, ApiKey, Memory, MemoryEvent
 from app.providers.base import FactKind, LLMProvider
 
 
@@ -332,3 +344,288 @@ def get_memory_detail(
         memory=_to_memory_list_item(memory),
         events=[MemoryEventItem.model_validate(evt) for evt in event_rows],
     )
+
+
+@dataclass(frozen=True)
+class ConsoleKeyView:
+    """API key display row for the console paired with its quarantined memory count."""
+
+    id: uuid.UUID
+    name: str
+    kind: KeyKind
+    max_trust: TrustLevel
+    key_prefix: str
+    created_at: datetime
+    last_used_at: datetime | None
+    revoked_at: datetime | None
+    quarantined_count: int
+
+
+@dataclass(frozen=True)
+class ReviewQueueItem:
+    """Quarantined memory item rendered in the console review queue."""
+
+    id: uuid.UUID
+    fact: str
+    container_tag: str
+    kind: FactKind
+    source: SourceType
+    trust: TrustLevel
+    is_instruction: bool
+    created_at: datetime
+    reason: str
+    created_by_key_id: uuid.UUID | None
+
+
+def list_console_keys(db: Session, *, user_id: uuid.UUID) -> list[ConsoleKeyView]:
+    """List a user's API keys along with each key's current quarantined memory count (T11)."""
+    keys = list(
+        db.execute(
+            select(ApiKey)
+            .where(ApiKey.user_id == user_id)
+            .order_by(ApiKey.created_at.desc(), ApiKey.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+    count_rows = db.execute(
+        select(Memory.created_by_key_id, func.count(Memory.id))
+        .where(
+            Memory.user_id == user_id,
+            Memory.status == "quarantined",
+            Memory.created_by_key_id.is_not(None),
+        )
+        .group_by(Memory.created_by_key_id)
+    ).all()
+    counts_by_key: dict[uuid.UUID, int] = {
+        key_id: int(cnt) for key_id, cnt in count_rows if key_id is not None
+    }
+    return [
+        ConsoleKeyView(
+            id=row.id,
+            name=row.name,
+            kind=cast(KeyKind, row.kind),
+            max_trust=cast(TrustLevel, row.max_trust),
+            key_prefix=row.key_prefix,
+            created_at=row.created_at,
+            last_used_at=row.last_used_at,
+            revoked_at=row.revoked_at,
+            quarantined_count=counts_by_key.get(row.id, 0),
+        )
+        for row in keys
+    ]
+
+
+def create_console_key(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    name: str,
+    kind: str,
+    max_trust: str,
+) -> tuple[ApiKey, str]:
+    """Validate inputs, create one API key for user_id, commit, and return (row, raw_key)."""
+    cleaned_name = name.strip()
+    if not cleaned_name or len(cleaned_name) > 128:
+        raise InvalidRequestError("Key name must be between 1 and 128 characters.")
+    if kind not in KEY_KINDS:
+        raise InvalidRequestError("Invalid API key kind.")
+    if max_trust not in TRUST_ORDER:
+        raise InvalidRequestError("Invalid max_trust level.")
+    row, raw_key = create_api_key(
+        db,
+        user_id=user_id,
+        name=cleaned_name,
+        kind=cast(KeyKind, kind),
+        max_trust=max_trust,
+    )
+    db.commit()
+    db.refresh(row)
+    return row, raw_key
+
+
+def revoke_console_key(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    key_id: uuid.UUID,
+) -> ApiKey:
+    """Revoke a user-owned API key by setting revoked_at (Rule T11: 404 across users)."""
+    key_row = db.execute(
+        select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == user_id)
+    ).scalar_one_or_none()
+    if key_row is None:
+        raise NotFoundError("API key not found.")
+    if key_row.revoked_at is None:
+        key_row.revoked_at = datetime.now(UTC)
+        db.commit()
+    return key_row
+
+
+def list_review_queue(db: Session, *, user_id: uuid.UUID) -> list[ReviewQueueItem]:
+    """List quarantined memories for a user with their quarantine reason from events (T11)."""
+    rows = list(
+        db.execute(
+            select(Memory)
+            .where(Memory.user_id == user_id, Memory.status == "quarantined")
+            .order_by(Memory.created_at.desc(), Memory.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+    if not rows:
+        return []
+
+    memory_ids = [row.id for row in rows]
+    events = list(
+        db.execute(
+            select(MemoryEvent)
+            .where(
+                MemoryEvent.user_id == user_id,
+                MemoryEvent.memory_id.in_(memory_ids),
+                MemoryEvent.event == "quarantined",
+            )
+            .order_by(MemoryEvent.created_at.desc(), MemoryEvent.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+    reason_by_id: dict[uuid.UUID, str] = {}
+    for evt in events:
+        if evt.memory_id is not None and evt.memory_id not in reason_by_id:
+            raw_reason = evt.detail.get("reason")
+            reason_by_id[evt.memory_id] = (
+                str(raw_reason) if isinstance(raw_reason, str) and raw_reason else "quarantined"
+            )
+
+    return [
+        ReviewQueueItem(
+            id=row.id,
+            fact=row.fact,
+            container_tag=row.container_tag,
+            kind=cast(FactKind, row.kind),
+            source=cast(SourceType, row.source),
+            trust=cast(TrustLevel, row.effective_trust),
+            is_instruction=row.is_instruction,
+            created_at=row.created_at,
+            reason=reason_by_id.get(row.id, "quarantined"),
+            created_by_key_id=row.created_by_key_id,
+        )
+        for row in rows
+    ]
+
+
+def approve_memory(
+    db: Session,
+    *,
+    provider: LLMProvider,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+) -> str:
+    """Promote a quarantined memory for a console user and run S1-S3 without trust check (S4)."""
+    initial_mem = _load_user_memory(db, user_id=user_id, memory_id=memory_id)
+    container_tag = initial_mem.container_tag
+    try:
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        db.execute(text("SET LOCAL idle_in_transaction_session_timeout = '60s'"))
+        acquire_container_lock(db, user_id, container_tag)
+
+        mem = db.execute(
+            select(Memory)
+            .where(Memory.id == memory_id, Memory.user_id == user_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if mem is None:
+            raise NotFoundError("Memory not found.")
+        if mem.status != "quarantined":
+            raise InvalidRequestError("Only quarantined memories can be approved.")
+
+        _stored_mem, outcome = resolve_and_store_active_fact(
+            db,
+            provider=provider,
+            user_id=user_id,
+            container_tag=mem.container_tag,
+            fact=mem.fact,
+            kind=cast(FactKind, mem.kind),
+            embedding=[float(val) for val in mem.embedding],
+            source=cast(SourceType, mem.source),
+            declared_trust=cast(TrustLevel, mem.declared_trust),
+            effective_trust=cast(TrustLevel, mem.effective_trust),
+            is_instruction=mem.is_instruction,
+            actor=f"user:{user_id}",
+            raw_input_id=mem.raw_input_id,
+            created_by_key_id=mem.created_by_key_id,
+            respect_trust_comparison=False,
+            exclude_memory_id=mem.id,
+            existing_memory=mem,
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return "duplicate" if outcome == "duplicate" else "active"
+
+
+def reject_memory(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+) -> None:
+    """Reject a quarantined memory owned by the signed-in console user (T7, T11)."""
+    mem = _load_user_memory(db, user_id=user_id, memory_id=memory_id)
+    if mem.status != "quarantined":
+        raise InvalidRequestError("Only quarantined memories can be rejected.")
+    mem.status = "rejected"
+    mem.updated_at = datetime.now(UTC)
+    db.add(
+        MemoryEvent(
+            user_id=user_id,
+            memory_id=mem.id,
+            event="rejected",
+            actor=f"user:{user_id}",
+            detail={"previous_status": "quarantined"},
+        )
+    )
+    db.commit()
+
+
+def reject_all_quarantined_for_key(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    key_id: uuid.UUID,
+) -> int:
+    """Reject all quarantined memories created by one user-owned API key (T7, T11)."""
+    key_row = db.execute(
+        select(ApiKey).where(ApiKey.id == key_id, ApiKey.user_id == user_id)
+    ).scalar_one_or_none()
+    if key_row is None:
+        raise NotFoundError("API key not found.")
+
+    rows = list(
+        db.execute(
+            select(Memory).where(
+                Memory.user_id == user_id,
+                Memory.created_by_key_id == key_id,
+                Memory.status == "quarantined",
+            )
+        )
+        .scalars()
+        .all()
+    )
+    now = datetime.now(UTC)
+    for row in rows:
+        row.status = "rejected"
+        row.updated_at = now
+        db.add(
+            MemoryEvent(
+                user_id=user_id,
+                memory_id=row.id,
+                event="rejected",
+                actor=f"user:{user_id}",
+                detail={"reason": "bulk_key_reject", "key_id": str(key_id)},
+            )
+        )
+    db.commit()
+    return len(rows)

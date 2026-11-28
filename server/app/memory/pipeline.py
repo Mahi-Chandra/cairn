@@ -193,6 +193,7 @@ def resolve_and_store_active_fact(
     created_by_key_id: uuid.UUID | None = None,
     respect_trust_comparison: bool = True,
     exclude_memory_id: uuid.UUID | None = None,
+    existing_memory: Memory | None = None,
     judge_budget: list[int] | None = None,
     stats: dict[str, int] | None = None,
 ) -> tuple[Memory | None, Literal["active", "quarantined", "duplicate", "quarantine_dropped"]]:
@@ -242,6 +243,24 @@ def resolve_and_store_active_fact(
                 },
             )
         )
+        if existing_memory is not None:
+            existing_memory.status = "superseded"
+            existing_memory.superseded_by = duplicate_candidate.id
+            existing_memory.approved_at = now
+            existing_memory.approved_by_user = True
+            existing_memory.updated_at = now
+            db.add(
+                MemoryEvent(
+                    user_id=user_id,
+                    memory_id=existing_memory.id,
+                    event="approved",
+                    actor=actor,
+                    detail={
+                        "outcome": "duplicate",
+                        "superseded_by": str(duplicate_candidate.id),
+                    },
+                )
+            )
         db.flush()
         return None, "duplicate"
 
@@ -295,22 +314,29 @@ def resolve_and_store_active_fact(
             db.flush()
             return quarantined_mem, "quarantined"
 
-        active_mem = Memory(
-            user_id=user_id,
-            container_tag=container_tag,
-            fact=fact,
-            kind=kind,
-            embedding=embedding,
-            source=source,
-            declared_trust=declared_trust,
-            effective_trust=effective_trust,
-            is_instruction=is_instruction,
-            status="active",
-            raw_input_id=raw_input_id,
-            created_by_key_id=created_by_key_id,
-        )
-        db.add(active_mem)
-        db.flush()
+        if existing_memory is not None:
+            active_mem = existing_memory
+            active_mem.status = "active"
+            active_mem.approved_at = now
+            active_mem.approved_by_user = True
+            active_mem.updated_at = now
+        else:
+            active_mem = Memory(
+                user_id=user_id,
+                container_tag=container_tag,
+                fact=fact,
+                kind=kind,
+                embedding=embedding,
+                source=source,
+                declared_trust=declared_trust,
+                effective_trust=effective_trust,
+                is_instruction=is_instruction,
+                status="active",
+                raw_input_id=raw_input_id,
+                created_by_key_id=created_by_key_id,
+            )
+            db.add(active_mem)
+            db.flush()
 
         for cand in contradicting_candidates:
             cand.status = "superseded"
@@ -330,7 +356,7 @@ def resolve_and_store_active_fact(
             MemoryEvent(
                 user_id=user_id,
                 memory_id=active_mem.id,
-                event="created",
+                event="approved" if existing_memory is not None else "created",
                 actor=actor,
                 detail={
                     "source": source,
@@ -344,34 +370,42 @@ def resolve_and_store_active_fact(
         db.flush()
         return active_mem, "active"
 
-    # Unrelated or no candidates: insert active memory and created event.
-    new_mem = Memory(
-        user_id=user_id,
-        container_tag=container_tag,
-        fact=fact,
-        kind=kind,
-        embedding=embedding,
-        source=source,
-        declared_trust=declared_trust,
-        effective_trust=effective_trust,
-        is_instruction=is_instruction,
-        status="active",
-        raw_input_id=raw_input_id,
-        created_by_key_id=created_by_key_id,
-    )
-    db.add(new_mem)
-    db.flush()
+    # Unrelated or no candidates: promote existing approved memory or insert active memory.
+    if existing_memory is not None:
+        new_mem = existing_memory
+        new_mem.status = "active"
+        new_mem.approved_at = now
+        new_mem.approved_by_user = True
+        new_mem.updated_at = now
+    else:
+        new_mem = Memory(
+            user_id=user_id,
+            container_tag=container_tag,
+            fact=fact,
+            kind=kind,
+            embedding=embedding,
+            source=source,
+            declared_trust=declared_trust,
+            effective_trust=effective_trust,
+            is_instruction=is_instruction,
+            status="active",
+            raw_input_id=raw_input_id,
+            created_by_key_id=created_by_key_id,
+        )
+        db.add(new_mem)
+        db.flush()
     db.add(
         MemoryEvent(
             user_id=user_id,
             memory_id=new_mem.id,
-            event="created",
+            event="approved" if existing_memory is not None else "created",
             actor=actor,
             detail={
                 "source": source,
                 "declared_trust": declared_trust,
                 "effective_trust": effective_trust,
                 "is_instruction": is_instruction,
+                "superseded_count": 0,
             },
         )
     )
