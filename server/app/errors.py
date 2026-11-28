@@ -181,21 +181,25 @@ class RequestBodyLimitMiddleware:
                 break
 
         bytes_seen = 0
+        too_large = False
         response_started = False
 
         async def limited_receive() -> Message:
-            nonlocal bytes_seen
+            nonlocal bytes_seen, too_large
             message = await receive()
             if message.get("type") == "http.request":
                 chunk = message.get("body", b"")
                 if isinstance(chunk, bytes | bytearray):
                     bytes_seen += len(chunk)
                 if bytes_seen > max_bytes:
+                    too_large = True
                     raise _BodyTooLargeError()
             return message
 
         async def tracked_send(message: Message) -> None:
             nonlocal response_started
+            if too_large:
+                return
             if message.get("type") == "http.response.start":
                 response_started = True
             await send(message)
@@ -203,13 +207,14 @@ class RequestBodyLimitMiddleware:
         try:
             await self.app(scope, limited_receive, tracked_send)
         except _BodyTooLargeError:
-            if not response_started:
-                response = error_response(
-                    413,
-                    "too_large",
-                    "Request body exceeds maximum allowed size.",
-                )
-                await response(scope, receive, send)
+            pass
+        if too_large and not response_started:
+            response = error_response(
+                413,
+                "too_large",
+                "Request body exceeds maximum allowed size.",
+            )
+            await response(scope, receive, send)
 
 
 def _format_validation_error(exc: RequestValidationError) -> str:
