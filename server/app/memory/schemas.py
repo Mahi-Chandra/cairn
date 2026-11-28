@@ -72,6 +72,7 @@ class AddMemoryResult(BaseModel):
     raw_input_id: uuid.UUID
     memories: list[CreatedMemoryItem]
     counts: AddCounts
+    truncated: bool = False
 
 
 class MemoryEventItem(BaseModel):

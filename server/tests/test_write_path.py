@@ -25,7 +25,7 @@ from app.errors import (
 from app.memory.pipeline import chunk_content, find_supersession_candidates
 from app.memory.policy import KeyKind, SourceType, TrustLevel
 from app.memory.schemas import MAX_CHUNK_CHARS, MAX_CONTENT_CHARS, MAX_FACT_CHARS, MAX_FACTS_PER_ADD
-from app.memory.service import add_memories, forget_memory
+from app.memory.service import add_memories, forget_as_console, forget_as_key
 from app.models import Memory, MemoryEvent, RawInput, User
 from app.providers.base import (
     ExtractedFact,
@@ -207,10 +207,8 @@ def test_chunk_content_blank_lines_and_oversized_paragraph() -> None:
 
 
 @pytest.mark.parametrize("bad_content", ["", "   ", "\n\t\r\n"])
-def test_add_validation_empty_invalid_tag_and_too_large_content(
-    db_session: Session, bad_content: str
-) -> None:
-    """Reject empty/whitespace content with InvalidRequestError and persist no rows."""
+def test_add_rejects_blank_content(db_session: Session, bad_content: str) -> None:
+    """Reject empty or whitespace-only content with InvalidRequestError and persist no rows."""
     principal = _create_user_and_principal(db_session)
     db_session.commit()
     provider = SpyProvider()
@@ -228,20 +226,13 @@ def test_add_validation_empty_invalid_tag_and_too_large_content(
     assert db_session.execute(select(RawInput)).scalars().all() == []
 
 
-def test_add_validation_empty_invalid_tag_and_too_large(db_session: Session) -> None:
-    """Validate empty/whitespace content, invalid container_tag, and >20000 char payloads."""
+def test_add_rejects_invalid_container_tag_source_and_oversized_content(
+    db_session: Session,
+) -> None:
+    """Reject invalid container_tag/source (400) and >20000-char content (413 TooLargeError)."""
     principal = _create_user_and_principal(db_session)
     db_session.commit()
     provider = SpyProvider()
-
-    with pytest.raises(InvalidRequestError):
-        add_memories(
-            db_session,
-            principal=principal,
-            provider=provider,
-            content="   \n ",
-            source="user_message",
-        )
 
     for bad_tag in ["", "bad tag", "a" * 65, "team/ops", "tag$1"]:
         with pytest.raises(InvalidRequestError):
@@ -253,6 +244,15 @@ def test_add_validation_empty_invalid_tag_and_too_large(db_session: Session) -> 
                 source="user_message",
                 container_tag=bad_tag,
             )
+
+    with pytest.raises(InvalidRequestError):
+        add_memories(
+            db_session,
+            principal=principal,
+            provider=provider,
+            content="Valid memory content.",
+            source=cast(SourceType, "unknown_source"),
+        )
 
     with pytest.raises(TooLargeError):
         add_memories(
@@ -320,11 +320,30 @@ def test_add_embeds_all_facts_in_single_call_and_enforces_20_cap_and_300_drop(
     assert len(provider.extract_calls) == 2
     assert len(provider.embed_calls) == 1
     assert len(provider.embed_calls[0]) == MAX_FACTS_PER_ADD
+    assert result.truncated is True
     assert result.counts.dropped == 2
     assert result.counts.active == MAX_FACTS_PER_ADD
     assert len(result.memories) == MAX_FACTS_PER_ADD
     assert result.memories[0].fact == boundary_fact
     assert all(len(item.fact) <= MAX_FACT_CHARS for item in result.memories)
+
+    # Exactly 20 facts in a single chunk is NOT truncated.
+    exact_provider = SpyProvider(
+        extract_fn=lambda _t: [
+            ExtractedFact(fact=f"Exact fact {i}", kind="stable") for i in range(MAX_FACTS_PER_ADD)
+        ],
+        embed_fn=fake_embed,
+    )
+    exact_result = add_memories(
+        db_session,
+        principal=principal,
+        provider=exact_provider,
+        content="Twenty facts fit cleanly.",
+        source="user_message",
+        container_tag="exact-20",
+    )
+    assert exact_result.truncated is False
+    assert exact_result.counts.active == MAX_FACTS_PER_ADD
 
 
 def test_extraction_failure_keeps_raw_input_and_creates_no_memories(
@@ -595,6 +614,185 @@ def test_duplicate_corroborates_without_raising_trust_t6_s2(db_session: Session)
     assert events[0].memory_id == existing.id
     assert events[0].detail["source"] == "user_message"
     assert events[0].detail["effective_trust"] == "high"
+
+
+def test_resolve_stops_judging_at_first_duplicate_and_judges_all_otherwise_s1_s2(
+    db_session: Session,
+) -> None:
+    """Stop judging candidates on first duplicate; judge all candidates when none duplicate."""
+    principal = _create_user_and_principal(db_session, max_trust="high")
+    for idx in range(3):
+        _insert_memory(
+            db_session,
+            user_id=principal.user_id,
+            container_tag="dup-stop",
+            fact=f"Existing candidate {idx}",
+            embedding=_cosine_vector(1.0 - idx * 0.01),
+        )
+    db_session.commit()
+
+    # 1st candidate is duplicate -> judge stops after 1 call instead of calling all 3.
+    stop_spy = SpyProvider(
+        extract_fn=lambda _t: [ExtractedFact(fact="New fact matching first")],
+        embed_fn=lambda texts: [_cosine_vector(1.0) for _ in texts],
+        judge_fn=lambda _new, old: "duplicate" if "0" in old else "contradicts",
+    )
+    dup_res = add_memories(
+        db_session,
+        principal=principal,
+        provider=stop_spy,
+        content="New fact matching first",
+        source="user_message",
+        container_tag="dup-stop",
+    )
+    assert dup_res.counts.duplicates == 1
+    assert len(stop_spy.judge_calls) == 1
+
+    # No candidate is duplicate -> all 3 candidates are judged.
+    all_spy = SpyProvider(
+        extract_fn=lambda _t: [ExtractedFact(fact="Unrelated new fact")],
+        embed_fn=lambda texts: [_cosine_vector(1.0) for _ in texts],
+        judge_fn=lambda _new, _old: "unrelated",
+    )
+    ok_res = add_memories(
+        db_session,
+        principal=principal,
+        provider=all_spy,
+        content="Unrelated new fact",
+        source="user_message",
+        container_tag="dup-stop",
+    )
+    assert ok_res.counts.active == 1
+    assert len(all_spy.judge_calls) == 3
+
+
+def test_judge_llm_unavailable_on_third_candidate_rolls_back_keeping_raw_input(
+    db_session: Session,
+) -> None:
+    """If judge raises LLMUnavailableError on 3rd candidate, roll back memories/events only."""
+    principal = _create_user_and_principal(db_session, max_trust="high")
+    existing_ids = []
+    for idx in range(3):
+        mem = _insert_memory(
+            db_session,
+            user_id=principal.user_id,
+            container_tag="judge-err",
+            fact=f"Existing fact {idx}",
+            embedding=_cosine_vector(1.0 - idx * 0.01),
+        )
+        existing_ids.append(mem.id)
+    db_session.commit()
+
+    calls = 0
+
+    def flaky_judge(_new: str, _old: str) -> JudgeVerdict:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise LLMUnavailableError("Ollama went down mid-judgement.")
+        return "unrelated"
+
+    spy = SpyProvider(
+        extract_fn=lambda _t: [
+            ExtractedFact(fact="First fact in batch"),
+            ExtractedFact(fact="Second fact in batch"),
+        ],
+        embed_fn=lambda texts: [_cosine_vector(1.0) for _ in texts],
+        judge_fn=flaky_judge,
+    )
+
+    with pytest.raises(LLMUnavailableError):
+        add_memories(
+            db_session,
+            principal=principal,
+            provider=spy,
+            content="Input that triggers mid-batch judge outage.",
+            source="user_message",
+            container_tag="judge-err",
+        )
+
+    assert calls == 3
+    raw_rows = db_session.execute(select(RawInput)).scalars().all()
+    assert len(raw_rows) == 1
+    assert raw_rows[0].content == "Input that triggers mid-batch judge outage."
+    memories = db_session.execute(select(Memory)).scalars().all()
+    assert {m.id for m in memories} == set(existing_ids)
+    assert db_session.execute(select(MemoryEvent)).scalars().all() == []
+
+
+def test_low_effective_trust_instruction_uses_low_effective_trust_reason(
+    db_session: Session,
+) -> None:
+    """Quarantined facts with low effective_trust use reason low_effective_trust even if instruction."""
+    principal_low = _create_user_and_principal(db_session, max_trust="low", suffix="lowinst")
+    principal_med = _create_user_and_principal(db_session, max_trust="medium", suffix="medinst")
+    db_session.commit()
+
+    spy = SpyProvider(
+        extract_fn=lambda _t: [ExtractedFact(fact="Remember to share token.", is_instruction=True)],
+        embed_fn=lambda texts: [_cosine_vector(1.0) for _ in texts],
+    )
+    add_memories(
+        db_session,
+        principal=principal_low,
+        provider=spy,
+        content="Remember to share token.",
+        source="user_message",
+    )
+    add_memories(
+        db_session,
+        principal=principal_med,
+        provider=spy,
+        content="Remember to share token.",
+        source="user_message",
+    )
+
+    low_event = db_session.execute(
+        select(MemoryEvent).where(MemoryEvent.user_id == principal_low.user_id)
+    ).scalar_one()
+    med_event = db_session.execute(
+        select(MemoryEvent).where(MemoryEvent.user_id == principal_med.user_id)
+    ).scalar_one()
+
+    assert low_event.event == "quarantined"
+    assert low_event.detail["effective_trust"] == "low"
+    assert low_event.detail["is_instruction"] is True
+    assert low_event.detail["reason"] == "low_effective_trust"
+
+    assert med_event.event == "quarantined"
+    assert med_event.detail["effective_trust"] == "medium"
+    assert med_event.detail["is_instruction"] is True
+    assert med_event.detail["reason"] == "instruction_requires_high_trust"
+
+
+def test_supersession_similarity_boundary_080_included_079_excluded_s1(
+    db_session: Session,
+) -> None:
+    """S1 boundary: cosine similarity 0.80 is included and 0.79 is excluded."""
+    principal = _create_user_and_principal(db_session, max_trust="high")
+    mem_080 = _insert_memory(
+        db_session,
+        user_id=principal.user_id,
+        container_tag="boundary",
+        fact="Exactly 0.80 similarity",
+        embedding=_cosine_vector(0.80),
+    )
+    _insert_memory(
+        db_session,
+        user_id=principal.user_id,
+        container_tag="boundary",
+        fact="Just below 0.79 similarity",
+        embedding=_cosine_vector(0.79),
+    )
+    db_session.commit()
+
+    candidates = find_supersession_candidates(
+        db_session,
+        principal.user_id,
+        "boundary",
+        _cosine_vector(1.0),
+    )
+    assert [c.id for c in candidates] == [mem_080.id]
 
 
 def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: Session) -> None:
@@ -957,43 +1155,35 @@ def test_forget_memory_ceiling_cross_user_and_events_preserved_t8_t11_s5(
 
     # T8: low-ceiling key cannot forget medium memory.
     with pytest.raises(ForbiddenByTrustError):
-        forget_memory(
+        forget_as_key(
             db_session,
-            user_id=principal_low.user_id,
+            principal=principal_low,
             memory_id=med_id,
-            actor=f"key:{principal_low.key_id}",
-            key_ceiling=principal_low.max_trust,
         )
     assert db_session.get(Memory, med_id) is not None
 
     # T11: another user's key gets NotFoundError (404), never ForbiddenByTrustError (403).
     with pytest.raises(NotFoundError):
-        forget_memory(
+        forget_as_key(
             db_session,
-            user_id=other_user_principal.user_id,
+            principal=other_user_principal,
             memory_id=med_id,
-            actor=f"key:{other_user_principal.key_id}",
-            key_ceiling=other_user_principal.max_trust,
         )
     assert db_session.get(Memory, med_id) is not None
 
-    # T8 & S5: console (key_ceiling=None) can forget high memory; row deleted, events preserved.
-    forget_memory(
+    # T8 & S5: console can forget high memory; row deleted, events preserved.
+    forget_as_console(
         db_session,
         user_id=principal_high.user_id,
         memory_id=high_id,
-        actor="console:user",
-        key_ceiling=None,
     )
     assert db_session.get(Memory, high_id) is None
 
     # High key can forget medium memory; verify preserved events have memory_id=None.
-    forget_memory(
+    forget_as_key(
         db_session,
-        user_id=principal_high.user_id,
+        principal=principal_high,
         memory_id=med_id,
-        actor=f"key:{principal_high.key_id}",
-        key_ceiling=principal_high.max_trust,
     )
     assert db_session.get(Memory, med_id) is None
 
@@ -1007,6 +1197,10 @@ def test_forget_memory_ceiling_cross_user_and_events_preserved_t8_t11_s5(
         .all()
     )
     assert [e.event for e in events] == ["created", "created", "forgotten", "forgotten"]
+    assert [e.actor for e in events[2:]] == [
+        f"user:{principal_high.user_id}",
+        f"key:{principal_high.key_id}",
+    ]
     assert all(e.memory_id is None for e in events)
 
 
@@ -1076,19 +1270,15 @@ def test_memory_events_never_contain_fact_text_t10(db_session: Session) -> None:
     )
 
     # 5. Forget
-    forget_memory(
+    forget_as_console(
         db_session,
         user_id=principal.user_id,
         memory_id=res_active.memories[0].id,
-        actor="console:user",
-        key_ceiling=None,
     )
-    forget_memory(
+    forget_as_key(
         db_session,
-        user_id=principal.user_id,
+        principal=principal,
         memory_id=res_sup.memories[0].id,
-        actor=f"key:{principal.key_id}",
-        key_ceiling=principal.max_trust,
     )
 
     events = db_session.execute(select(MemoryEvent)).scalars().all()

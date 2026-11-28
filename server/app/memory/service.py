@@ -35,29 +35,31 @@ def add_memories(
     )
 
 
-def forget_memory(
+def _load_user_memory(
     db: Session,
     *,
     user_id: uuid.UUID,
     memory_id: uuid.UUID,
-    actor: str,
-    key_ceiling: TrustLevel | None = None,
-) -> None:
-    """Hard-delete a user-owned memory after enforcing T8/T11/S5 and recording an audit event."""
+) -> Memory:
+    """Load a memory scoped by user_id (Rule T11), raising 404 NotFoundError if absent."""
     memory = db.execute(
         select(Memory).where(Memory.id == memory_id, Memory.user_id == user_id)
     ).scalar_one_or_none()
     if memory is None:
         raise NotFoundError("Memory not found.")
+    return memory
 
-    if key_ceiling is not None and not can_key_forget(
-        key_ceiling, cast(TrustLevel, memory.effective_trust)
-    ):
-        raise ForbiddenByTrustError("API key trust ceiling cannot forget this memory.")
 
+def _delete_memory_with_event(
+    db: Session,
+    memory: Memory,
+    *,
+    actor: str,
+) -> None:
+    """Record a content-free forgotten event, hard-delete the memory row (S5), and commit."""
     db.add(
         MemoryEvent(
-            user_id=user_id,
+            user_id=memory.user_id,
             memory_id=memory.id,
             event="forgotten",
             actor=actor,
@@ -70,3 +72,27 @@ def forget_memory(
     db.flush()
     db.delete(memory)
     db.commit()
+
+
+def forget_as_key(
+    db: Session,
+    *,
+    principal: Principal,
+    memory_id: uuid.UUID,
+) -> None:
+    """Hard-delete a user-owned memory for an API key, always enforcing T8 and T11."""
+    memory = _load_user_memory(db, user_id=principal.user_id, memory_id=memory_id)
+    if not can_key_forget(principal.max_trust, cast(TrustLevel, memory.effective_trust)):
+        raise ForbiddenByTrustError("API key trust ceiling cannot forget this memory.")
+    _delete_memory_with_event(db, memory, actor=f"key:{principal.key_id}")
+
+
+def forget_as_console(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+) -> None:
+    """Hard-delete any memory owned by the signed-in console user (T8, T11, S5)."""
+    memory = _load_user_memory(db, user_id=user_id, memory_id=memory_id)
+    _delete_memory_with_event(db, memory, actor=f"user:{user_id}")

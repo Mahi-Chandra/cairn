@@ -179,9 +179,9 @@ def resolve_and_store_active_fact(
     for candidate in candidates:
         verdict = provider.judge(fact, candidate.fact)
         if verdict == "duplicate":
-            if duplicate_candidate is None:
-                duplicate_candidate = candidate
-        elif verdict == "contradicts":
+            duplicate_candidate = candidate
+            break
+        if verdict == "contradicts":
             contradicting_candidates.append(candidate)
 
     now = datetime.now(UTC)
@@ -377,12 +377,17 @@ def ingest_memories(
     chunks = chunk_content(content, max_chunk_chars=MAX_CHUNK_CHARS)
     kept_facts: list[ExtractedFact] = []
     dropped = 0
+    truncated = False
 
-    for chunk in chunks:
+    for chunk_idx, chunk in enumerate(chunks):
         if len(kept_facts) >= MAX_FACTS_PER_ADD:
+            truncated = True
             break
         extracted = provider.extract(chunk)
         for item in extracted:
+            if len(kept_facts) >= MAX_FACTS_PER_ADD:
+                truncated = True
+                break
             fact_text = item.fact.strip()
             if not fact_text or len(fact_text) > MAX_FACT_CHARS:
                 dropped += 1
@@ -394,14 +399,18 @@ def ingest_memories(
                     is_instruction=item.is_instruction,
                 )
             )
-            if len(kept_facts) >= MAX_FACTS_PER_ADD:
-                break
+        if truncated:
+            break
+        if len(kept_facts) >= MAX_FACTS_PER_ADD and chunk_idx < len(chunks) - 1:
+            truncated = True
+            break
 
     if not kept_facts:
         return AddMemoryResult(
             raw_input_id=raw_input_id,
             memories=[],
             counts=AddCounts(dropped=dropped),
+            truncated=truncated,
         )
 
     embeddings = provider.embed([item.fact for item in kept_facts])
@@ -446,9 +455,9 @@ def ingest_memories(
                         actor=actor,
                         detail={
                             "reason": (
-                                "instruction_requires_high_trust"
-                                if is_instruction
-                                else "low_effective_trust"
+                                "low_effective_trust"
+                                if effective_trust == "low"
+                                else "instruction_requires_high_trust"
                             ),
                             "source": source,
                             "declared_trust": declared_trust,
@@ -500,4 +509,5 @@ def ingest_memories(
         raw_input_id=raw_input_id,
         memories=result_items,
         counts=counts,
+        truncated=truncated,
     )
