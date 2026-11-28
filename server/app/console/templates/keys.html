@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block content %}
+{% if new_raw_key %}
+<div class="alert">
+  <strong>New API key (shown once — copy it now):</strong><br>
+  <code>{{ new_raw_key }}</code>
+</div>
+{% endif %}
+
+{% if error_message %}
+<div class="alert">{{ error_message }}</div>
+{% endif %}
+
+<div class="card">
+  <h2>Create API Key</h2>
+  <p class="muted">
+    Trust ceiling caps what facts a key can make active: <code>medium</code> (default for both
+    <code>assistant</code> and <code>app</code> keys) keeps instruction-like facts quarantined while
+    letting ordinary facts become active; <code>low</code> sends every fact to the review queue;
+    <code>high</code> lets a fact claimed as <code>user_message</code> become active even if it is
+    instruction-like.
+  </p>
+  <form method="post" action="/keys">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <label>Name <input type="text" name="name" required maxlength="128" placeholder="Cursor laptop"></label>
+    <label>Kind
+      <select name="kind">
+        <option value="assistant" selected>assistant</option>
+        <option value="app">app</option>
+      </select>
+    </label>
+    <label>Trust Ceiling
+      <select name="max_trust">
+        <option value="low">low</option>
+        <option value="medium" selected>medium (default)</option>
+        <option value="high">high</option>
+      </select>
+    </label>
+    <button type="submit" class="primary">Create Key</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Your API Keys</h2>
+  {% if keys %}
+  <table>
+    <thead>
+      <tr>
+        <th>Name</th>
+        <th>Kind</th>
+        <th>Ceiling</th>
+        <th>Prefix</th>
+        <th>Quarantined</th>
+        <th>Created</th>
+        <th>Last Used</th>
+        <th>Status</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for key in keys %}
+      <tr>
+        <td>{{ key.name }}</td>
+        <td>{{ key.kind }}</td>
+        <td>{{ key.max_trust }}</td>
+        <td><code>{{ key.key_prefix }}</code></td>
+        <td>{{ key.quarantined_count }}</td>
+        <td>{{ key.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</td>
+        <td>{% if key.last_used_at %}{{ key.last_used_at.strftime("%Y-%m-%d %H:%M UTC") }}{% else %}-{% endif %}</td>
+        <td>{% if key.revoked_at %}Revoked{% else %}Active{% endif %}</td>
+        <td>
+          {% if not key.revoked_at %}
+          <form class="inline-form" method="post" action="/keys/{{ key.id }}/revoke">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">Revoke</button>
+          </form>
+          {% endif %}
+          {% if key.quarantined_count > 0 %}
+          <form class="inline-form" method="post" action="/keys/{{ key.id }}/reject-quarantined">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">Reject all quarantined ({{ key.quarantined_count }})</button>
+          </form>
+          {% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No API keys created yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

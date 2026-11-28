@@ -272,14 +272,14 @@ def list_memories(
     db: Session,
     *,
     user_id: uuid.UUID,
-    container_tag: str = "default",
+    container_tag: str | None = "default",
     status: str = "active",
     limit: int = DEFAULT_LIST_LIMIT,
     cursor: str | None = None,
     key_kind: KeyKind | None = None,
 ) -> MemoryListResult:
     """Return user/container/status-scoped memories ordered newest-first with keyset cursor."""
-    if CONTAINER_TAG_RE.fullmatch(container_tag) is None:
+    if container_tag is not None and CONTAINER_TAG_RE.fullmatch(container_tag) is None:
         raise InvalidRequestError("Invalid container_tag.")
     if status not in MEMORY_STATUSES:
         raise InvalidRequestError("Invalid memory status filter.")
@@ -290,9 +290,10 @@ def list_memories(
 
     stmt = select(Memory).where(
         Memory.user_id == user_id,
-        Memory.container_tag == container_tag,
         Memory.status == status,
     )
+    if container_tag is not None:
+        stmt = stmt.where(Memory.container_tag == container_tag)
     if cursor is not None:
         cursor_ts, cursor_id = decode_memory_cursor(cursor)
         stmt = stmt.where(

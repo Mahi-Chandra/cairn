@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Browse Memories</h2>
+  <form method="get" action="/memories">
+    <label>Status
+      <select name="status">
+        {% for st in statuses %}
+        <option value="{{ st }}"{% if st == selected_status %} selected{% endif %}>{{ st }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Container <input type="text" name="container_tag" value="{{ selected_container }}" placeholder="all"></label>
+    <button type="submit">Filter</button>
+  </form>
+</div>
+
+<div class="card">
+  {% if memories %}
+  <table>
+    <thead>
+      <tr>
+        <th>Fact</th>
+        <th>Kind</th>
+        <th>Source / Trust</th>
+        <th>Status</th>
+        <th>Created</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for mem in memories %}
+      <tr>
+        <td>{{ mem.fact }}</td>
+        <td>{{ mem.kind }}</td>
+        <td>{{ mem.source }} / {{ mem.trust }}</td>
+        <td>
+          {{ mem.status }}
+          {% if mem.unverified %}<span class="badge">UNVERIFIED</span>{% endif %}
+          {% if mem.is_instruction %}<span class="badge">instruction_like</span>{% endif %}
+        </td>
+        <td>{{ mem.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</td>
+        <td>
+          <form class="inline-form" method="post" action="/memories/{{ mem.id }}/forget">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">Forget</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if next_cursor %}
+  <p>
+    <a href="/memories?status={{ selected_status }}&amp;container_tag={{ selected_container }}&amp;cursor={{ next_cursor }}">Next page &rarr;</a>
+  </p>
+  {% endif %}
+  {% else %}
+  <p class="muted">No memories found for the selected filter.</p>
+  {% endif %}
+</div>
+{% endblock %}

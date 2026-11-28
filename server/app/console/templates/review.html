@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card">
+  <h2>Quarantine Review Queue</h2>
+  <p class="muted">
+    Quarantined facts are untrusted data awaiting human review. Only signed-in users can approve or reject them.
+  </p>
+  {% if items %}
+  <table>
+    <thead>
+      <tr>
+        <th>Fact (Untrusted Data)</th>
+        <th>Container</th>
+        <th>Source / Trust</th>
+        <th>Reason / Flags</th>
+        <th>Created</th>
+        <th>Decision</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in items %}
+      <tr>
+        <td>{{ item.fact }}</td>
+        <td><code>{{ item.container_tag }}</code></td>
+        <td>{{ item.source }} / {{ item.trust }}</td>
+        <td>
+          <span class="badge">{{ item.reason }}</span>
+          {% if item.is_instruction %}<span class="badge">instruction_like</span>{% endif %}
+        </td>
+        <td>{{ item.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</td>
+        <td>
+          <form class="inline-form" method="post" action="/review/{{ item.id }}/approve">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="primary">Approve</button>
+          </form>
+          <form class="inline-form" method="post" action="/review/{{ item.id }}/reject">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="danger">Reject</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">No quarantined memories awaiting review.</p>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,443 @@
+"""Server-rendered Jinja2 console routes behind Google OAuth session and CSRF."""
+
+import logging
+import uuid
+from pathlib import Path
+from typing import Any
+
+import anyio
+import jinja2
+from authlib.integrations.starlette_client import OAuthError  # type: ignore[import-untyped]
+from fastapi import APIRouter, Depends, Form, Query, Request, Response
+from fastapi.responses import RedirectResponse
+from fastapi.templating import Jinja2Templates
+from sqlalchemy.orm import Session
+
+from app.auth.google import (
+    create_google_oauth_client,
+    get_google_redirect_uri,
+    is_google_oauth_configured,
+    upsert_google_user,
+)
+from app.auth.session import (
+    clear_session,
+    get_or_create_csrf_token,
+    get_session_user_id,
+    rotate_login_session,
+    verify_csrf_token,
+)
+from app.db import get_db, get_session_factory
+from app.deps import get_llm_provider
+from app.errors import InvalidRequestError
+from app.memory import service
+from app.models import MEMORY_STATUSES, User
+from app.providers.base import LLMProvider
+
+logger = logging.getLogger(__name__)
+
+CONSOLE_DIR = Path(__file__).resolve().parent
+CONSOLE_STATIC_DIR = CONSOLE_DIR / "static"
+CONSOLE_TEMPLATES_DIR = CONSOLE_DIR / "templates"
+
+_JINJA_ENV = jinja2.Environment(
+    loader=jinja2.FileSystemLoader(str(CONSOLE_TEMPLATES_DIR)),
+    autoescape=jinja2.select_autoescape(
+        enabled_extensions=("html", "xml"), default_for_string=True
+    ),
+)
+templates = Jinja2Templates(env=_JINJA_ENV)
+
+_CONSOLE_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+router = APIRouter(tags=["console"])
+
+
+def _render_console(
+    request: Request,
+    template_name: str,
+    *,
+    title: str,
+    current_user: User | None,
+    status_code: int = 200,
+    context: dict[str, Any] | None = None,
+) -> Response:
+    """Render an autoescaped Jinja2 console page with strict CSP and cache headers."""
+    ctx: dict[str, Any] = {
+        "title": title,
+        "current_user": current_user,
+        "csrf_token": get_or_create_csrf_token(request) if current_user is not None else "",
+    }
+    if context:
+        ctx.update(context)
+    return templates.TemplateResponse(
+        request=request,
+        name=template_name,
+        context=ctx,
+        status_code=status_code,
+        headers=_CONSOLE_SECURITY_HEADERS,
+    )
+
+
+def _load_session_user(db: Session, request: Request) -> User | None:
+    """Return the signed-in User row or clear invalid/stale sessions."""
+    user_id = get_session_user_id(request)
+    if user_id is None:
+        return None
+    user = db.get(User, user_id)
+    if user is None:
+        clear_session(request)
+        return None
+    return user
+
+
+def _upsert_google_user_sync(google_sub: str, email: str, name: str | None) -> uuid.UUID:
+    """Run synchronous Google user upsert on a short-lived DB session and return user.id."""
+    db = get_session_factory()()
+    try:
+        user = upsert_google_user(db, google_sub=google_sub, email=email, name=name)
+        return user.id
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@router.get("/", response_model=None)
+def root_redirect(
+    request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Redirect signed-in console users to /keys and others to /login."""
+    user = _load_session_user(db, request)
+    target = "/keys" if user is not None else "/login"
+    return RedirectResponse(url=target, status_code=303)
+
+
+@router.get("/login", response_model=None)
+def login_page(
+    request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Render Google login page or login-not-configured notice."""
+    user = _load_session_user(db, request)
+    if user is not None:
+        return RedirectResponse(url="/keys", status_code=303)
+    return _render_console(
+        request,
+        "login.html",
+        title="Sign In",
+        current_user=None,
+        context={
+            "configured": is_google_oauth_configured(),
+            "error_message": None,
+        },
+    )
+
+
+@router.get("/auth/google/login", response_model=None)
+async def google_oauth_login(request: Request) -> Response:
+    """Redirect browser to Google's OpenID Connect authorization endpoint."""
+    client = create_google_oauth_client()
+    if client is None:
+        return RedirectResponse(url="/login", status_code=303)
+    redirect_uri = get_google_redirect_uri()
+    return await client.authorize_redirect(request, redirect_uri)  # type: ignore[no-any-return]
+
+
+@router.get("/auth/google/callback", response_model=None)
+async def google_oauth_callback(request: Request) -> Response:
+    """Verify state/nonce via Authlib, upsert user, rotate session, and redirect to /keys."""
+    client = create_google_oauth_client()
+    if client is None:
+        return _render_console(
+            request,
+            "login.html",
+            title="Sign In",
+            current_user=None,
+            status_code=400,
+            context={
+                "configured": False,
+                "error_message": "Google login is not configured.",
+            },
+        )
+    try:
+        token: dict[str, Any] = await client.authorize_access_token(request)
+    except OAuthError as exc:
+        logger.warning("Google OAuth callback rejected (%s)", type(exc).__name__)
+        return _render_console(
+            request,
+            "login.html",
+            title="Sign In Failed",
+            current_user=None,
+            status_code=401,
+            context={
+                "configured": True,
+                "error_message": "Google authentication failed. Please try again.",
+            },
+        )
+
+    userinfo = token.get("userinfo")
+    if not isinstance(userinfo, dict):
+        return _render_console(
+            request,
+            "login.html",
+            title="Sign In Failed",
+            current_user=None,
+            status_code=401,
+            context={
+                "configured": True,
+                "error_message": "Missing verified Google identity claims.",
+            },
+        )
+
+    sub = userinfo.get("sub")
+    email = userinfo.get("email")
+    name = userinfo.get("name")
+    email_verified = userinfo.get("email_verified")
+    if (
+        not isinstance(sub, str)
+        or not sub
+        or not isinstance(email, str)
+        or not email
+        or email_verified is False
+    ):
+        return _render_console(
+            request,
+            "login.html",
+            title="Sign In Failed",
+            current_user=None,
+            status_code=401,
+            context={
+                "configured": True,
+                "error_message": "Google account identity could not be verified.",
+            },
+        )
+
+    display_name = name if isinstance(name, str) and name.strip() else None
+    user_id = await anyio.to_thread.run_sync(_upsert_google_user_sync, sub, email, display_name)
+    rotate_login_session(request, user_id)
+    return RedirectResponse(url="/keys", status_code=303)
+
+
+@router.post("/logout", response_model=None)
+def logout_route(
+    request: Request,
+    csrf_token: str = Form(default=""),
+) -> Response:
+    """Verify CSRF, clear the session cookie, and redirect to /login."""
+    verify_csrf_token(request, csrf_token)
+    clear_session(request)
+    return RedirectResponse(url="/login", status_code=303)
+
+
+@router.get("/keys", response_model=None)
+def keys_page(
+    request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """List the signed-in user's API keys and quarantined counts."""
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    keys = service.list_console_keys(db, user_id=user.id)
+    return _render_console(
+        request,
+        "keys.html",
+        title="API Keys",
+        current_user=user,
+        context={
+            "keys": keys,
+            "new_raw_key": None,
+            "error_message": None,
+        },
+    )
+
+
+@router.post("/keys", response_model=None)
+def create_key_route(
+    request: Request,
+    name: str = Form(default=""),
+    kind: str = Form(default="assistant"),
+    max_trust: str = Form(default="medium"),
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Create a user API key after CSRF verification and display the raw key once."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+
+    error_message: str | None = None
+    raw_key: str | None = None
+    status_code = 200
+    try:
+        _row, raw_key = service.create_console_key(
+            db,
+            user_id=user.id,
+            name=name,
+            kind=kind,
+            max_trust=max_trust,
+        )
+    except InvalidRequestError as exc:
+        error_message = exc.message
+        status_code = 400
+
+    keys = service.list_console_keys(db, user_id=user.id)
+    return _render_console(
+        request,
+        "keys.html",
+        title="API Keys",
+        current_user=user,
+        status_code=status_code,
+        context={
+            "keys": keys,
+            "new_raw_key": raw_key,
+            "error_message": error_message,
+        },
+    )
+
+
+@router.post("/keys/{key_id}/revoke", response_model=None)
+def revoke_key_route(
+    key_id: uuid.UUID,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Revoke one user-owned API key after CSRF verification."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.revoke_console_key(db, user_id=user.id, key_id=key_id)
+    return RedirectResponse(url="/keys", status_code=303)
+
+
+@router.post("/keys/{key_id}/reject-quarantined", response_model=None)
+def reject_quarantined_by_key_route(
+    key_id: uuid.UUID,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Reject all quarantined memories created by one user-owned API key."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.reject_all_quarantined_for_key(db, user_id=user.id, key_id=key_id)
+    return RedirectResponse(url="/keys", status_code=303)
+
+
+@router.get("/review", response_model=None)
+def review_queue_page(
+    request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Render quarantined memories awaiting human review for the signed-in user."""
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    items = service.list_review_queue(db, user_id=user.id)
+    return _render_console(
+        request,
+        "review.html",
+        title="Review Queue",
+        current_user=user,
+        context={"items": items},
+    )
+
+
+@router.post("/review/{memory_id}/approve", response_model=None)
+def approve_memory_route(
+    memory_id: uuid.UUID,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+    provider: LLMProvider = Depends(get_llm_provider),  # noqa: B008
+) -> Response:
+    """Approve a quarantined memory behind session + CSRF auth (Rules T7, S4)."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.approve_memory(db, provider=provider, user_id=user.id, memory_id=memory_id)
+    return RedirectResponse(url="/review", status_code=303)
+
+
+@router.post("/review/{memory_id}/reject", response_model=None)
+def reject_memory_route(
+    memory_id: uuid.UUID,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Reject a quarantined memory behind session + CSRF auth (Rule T7)."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.reject_memory(db, user_id=user.id, memory_id=memory_id)
+    return RedirectResponse(url="/review", status_code=303)
+
+
+@router.get("/memories", response_model=None)
+def browse_memories_page(
+    request: Request,
+    status: str = Query(default="active"),
+    container_tag: str = Query(default=""),
+    cursor: str | None = Query(default=None),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Browse user memories filtered by status and optional container_tag."""
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    cleaned_container = container_tag.strip()
+    result = service.list_memories(
+        db,
+        user_id=user.id,
+        container_tag=cleaned_container if cleaned_container else None,
+        status=status,
+        cursor=cursor,
+    )
+    return _render_console(
+        request,
+        "memories.html",
+        title="Memories",
+        current_user=user,
+        context={
+            "memories": result.memories,
+            "next_cursor": result.next_cursor,
+            "selected_status": status,
+            "selected_container": cleaned_container,
+            "statuses": MEMORY_STATUSES,
+        },
+    )
+
+
+@router.post("/memories/{memory_id}/forget", response_model=None)
+def forget_memory_console_route(
+    memory_id: uuid.UUID,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Hard-delete a user-owned memory from the console (Rules T8, T11, S5)."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.forget_as_console(db, user_id=user.id, memory_id=memory_id)
+    return RedirectResponse(url="/memories", status_code=303)

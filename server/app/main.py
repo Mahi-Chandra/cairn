@@ -6,13 +6,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from mcp.server.mcpserver import MCPServer
+from starlette.middleware.sessions import SessionMiddleware
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1 import router as v1_router
 from app.auth.rate_limit import reset_rate_limiter
+from app.auth.session import SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECONDS
 from app.config import get_settings, validate_startup_settings
+from app.console import CONSOLE_STATIC_DIR, console_router
 from app.db import get_engine, verify_pgvector_version
 from app.errors import RequestBodyLimitMiddleware, register_exception_handlers
 from app.mcp_server.auth import MCPBearerAuthMiddleware
@@ -101,10 +105,24 @@ def create_app() -> FastAPI:
     settings = get_settings()
     application = FastAPI(title=settings.PRODUCT_NAME, lifespan=lifespan)
     register_exception_handlers(application)
+    application.mount(
+        "/console/static",
+        StaticFiles(directory=str(CONSOLE_STATIC_DIR)),
+        name="console_static",
+    )
     application.include_router(v1_router)
+    application.include_router(console_router)
     _mount_mcp(application)
 
     # Registration order matters in Starlette: last-added runs outermost.
+    application.add_middleware(
+        SessionMiddleware,
+        secret_key=settings.SESSION_SECRET,
+        session_cookie=SESSION_COOKIE_NAME,
+        max_age=SESSION_MAX_AGE_SECONDS,
+        same_site="lax",
+        https_only=(settings.ENV == "prod"),
+    )
     application.add_middleware(RequestBodyLimitMiddleware)
     application.add_middleware(RequestLoggingMiddleware)
 
