@@ -27,18 +27,25 @@ def is_google_oauth_configured(settings: Settings | None = None) -> bool:
     )
 
 
-def create_google_oauth_client(settings: Settings | None = None) -> StarletteOAuth2App | None:
+def create_google_oauth_client(
+    settings: Settings | None = None,
+    *,
+    transport: object | None = None,
+) -> StarletteOAuth2App | None:
     """Build and register the Authlib Google OIDC client, or return None if unconfigured."""
     cfg = settings if settings is not None else get_settings()
     if not is_google_oauth_configured(cfg):
         return None
+    client_kwargs: dict[str, object] = {"scope": GOOGLE_SCOPES}
+    if transport is not None:
+        client_kwargs["transport"] = transport
     oauth = OAuth()
     client = oauth.register(
         name="google",
         client_id=cfg.GOOGLE_CLIENT_ID,
         client_secret=cfg.GOOGLE_CLIENT_SECRET,
         server_metadata_url=GOOGLE_METADATA_URL,
-        client_kwargs={"scope": GOOGLE_SCOPES},
+        client_kwargs=client_kwargs,
     )
     return cast(StarletteOAuth2App, client)
 
