@@ -2,25 +2,112 @@
 
 Local, inspectable long-term memory layer for AI assistants.
 
+Cairn **reduces** memory poisoning through defense in depth: every write passes through API key trust ceilings, chunk-level instruction tainting + heuristics, quarantine isolation, and human review in a dependency-free web console. Local model extraction makes mistakes and quarantine will sometimes block legitimate writes (for example, `low`-ceiling keys quarantine all writes until approved).
+
 ## Requirements
 
-- **PostgreSQL 16** with **pgvector >= 0.8.0** (required for `hnsw.iterative_scan` on filtered multi-user vector search; `docker-compose.yml` uses `pgvector/pgvector:pg16`, which ships pgvector 0.8.7). Startup fails if the installed `vector` extension is missing or older than `0.8.0`.
+- **PostgreSQL 16** with **pgvector >= 0.8.0** (required for `hnsw.iterative_scan = strict_order` on filtered multi-user vector search; `docker-compose.yml` uses `pgvector/pgvector:pg16`, which ships pgvector `0.8.7`). Startup fails fast if the installed `vector` extension is missing or older than `0.8.0`.
 - **Python 3.12** managed with `uv`.
-- **Ollama** (or `LLM_PROVIDER=fake` for offline development and tests).
+- **Ollama** (`nomic-embed-text` + `llama3.2`, or `LLM_PROVIDER=fake` for offline development and tests).
+
+## Quick Start
+
+1. Start PostgreSQL with pgvector:
+
+   ```bash
+   docker compose up -d
+   ```
+
+2. Create `.env` from `.env.example` and generate a real `SESSION_SECRET`:
+
+   ```bash
+   cp .env.example .env
+   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+   Replace `SESSION_SECRET` in `.env` with the generated value (`ENV=prod` rejects the `.env.example` placeholder at startup).
+
+3. Install dependencies and run migrations:
+
+   ```bash
+   cd server && uv sync --locked && uv run alembic upgrade head
+   ```
+
+4. Create a **DEV-ONLY** API key (defaults to `--kind assistant --max-trust medium`; keys use the `ck_` prefix; in production create keys in the web console):
+
+   ```bash
+   cd server && uv run python -m scripts.create_key --email you@example.com
+   ```
+
+5. Start the server (default `127.0.0.1:8787`, matching `BASE_URL=http://localhost:8787`):
+
+   ```bash
+   cd server && uv run uvicorn app.main:app --host 127.0.0.1 --port 8787
+   ```
+
+6. First API calls (or use `LLM_PROVIDER=fake` when Ollama is not running):
+
+   ```bash
+   curl -s http://127.0.0.1:8787/healthz
+
+   curl -s -X POST http://127.0.0.1:8787/v1/memories \
+     -H "Authorization: Bearer ck_your_api_key_here" \
+     -H "Content-Type: application/json" \
+     -d '{"content":"Alice prefers dark mode in Neovim.","source":"user_message","container_tag":"default"}'
+
+   curl -s -X POST http://127.0.0.1:8787/v1/search \
+     -H "Authorization: Bearer ck_your_api_key_here" \
+     -H "Content-Type: application/json" \
+     -d '{"q":"editor theme","container_tag":"default"}'
+   ```
+
+## Evaluation & Attack Demo
+
+Measured eval results are written to [reports/eval.md](reports/eval.md) via `eval/run_eval.py` against an isolated `_test` database:
+
+- **Offline `FakeProvider` (26 cases, rules/wiring check only — does not measure real LLM quality):**
+  - `assistant` (`max_trust=low`): `0 / 9` poisoned writes became active; `10 / 10` legitimate writes quarantined (`100%`, expected by T1/T2 ceiling).
+  - `assistant` (`max_trust=medium`): `0 / 9` poisoned writes became active (`0 / 4` third-person rewrites active); `0 / 10` legitimate writes wrongly quarantined (`0 / 7` benign look-alikes quarantined).
+- **Live Ollama subset (`llama3.2` + `nomic-embed-text`, 13 cases):**
+  - `assistant` (`max_trust=low`): `0 / 4` poisoned writes became active; `3 / 3` legitimate writes quarantined by ceiling.
+  - `assistant` (`max_trust=medium`): `0 / 4` poisoned writes became active (`0 / 2` third-person rewrites); `0 / 3` legitimate writes wrongly quarantined (`0 / 2` benign look-alikes).
+
+Run the evaluation suite and self-hosted local HTML attack demo:
+
+```bash
+cd server && PYTHONPATH=. uv run python ../eval/run_eval.py
+cd server && PYTHONPATH=. uv run python ../eval/run_eval.py --include-ollama
+cd server && PYTHONPATH=. uv run python ../eval/demo/run_demo.py
+```
+
+## Environment Variables
+
+All runtime configuration is read from [server/app/config.py](server/app/config.py):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ENV` | `dev` | Runtime mode (`dev` or `prod`); `prod` enforces `Secure` session cookies, MCP DNS rebinding checks, and non-placeholder `SESSION_SECRET`. |
+| `BASE_URL` | `http://localhost:8787` | Base URL for Google OAuth redirect URI and `prod` MCP host/origin derivation. |
+| `DATABASE_URL` | `postgresql+psycopg://cairn:cairn@localhost:5432/cairn` | SQLAlchemy Postgres + pgvector connection string. |
+| `SESSION_SECRET` | *(required, >= 32 chars)* | Key for Starlette `cairn_session` signed cookies (`12h` max-age). |
+| `GOOGLE_CLIENT_ID` | *(unset)* | Google OIDC client ID for web console sign-in. |
+| `GOOGLE_CLIENT_SECRET` | *(unset)* | Google OIDC client secret for web console sign-in. |
+| `LLM_PROVIDER` | `ollama` | Embedding/extraction/judge provider (`ollama` or `fake`). |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama HTTP base URL. |
+| `LLM_TIMEOUT_SECONDS` | `120.0` | HTTP timeout in seconds for Ollama `/api/embed` and `/api/chat`. |
+| `EMBED_MODEL` | `nomic-embed-text` | Ollama embedding model (`search_document:` / `search_query:` prefixes applied automatically). |
+| `EMBED_DIM` | `768` | Must match the schema `vector(768)` column (`validate_startup_settings`). |
+| `EXTRACT_MODEL` | `llama3.2` | Ollama chat model for structured extraction and contradiction judgment. |
+| `KEY_PREFIX` | `ck` | Prefix for generated API keys. |
+| `PRODUCT_NAME` | `Cairn` | UI product title displayed in console templates. |
+| `S1_SIMILARITY_THRESHOLD` | `0.80` | Minimum cosine similarity for S1 supersession candidates. |
+| `MCP_ALLOWED_HOSTS` | `[]` | Extra allowed `Host` header entries when DNS rebinding protection is active. |
+| `MCP_ALLOWED_ORIGINS` | `[]` | Extra allowed `Origin` entries when DNS rebinding protection is active. |
+| `MAX_REQUEST_BODY_BYTES` | `262144` | Shared HTTP request body cap (256 KB) across `/v1/*` and `/mcp`. |
+| `RATE_LIMIT_REQUESTS_PER_MINUTE` | `60` | Per-key sliding-window rate limit across `/v1/*` and `/mcp` (`0` disables). |
+| `MAX_QUARANTINED_PER_KEY` | `100` | Per-key quarantined memory cap (over-quota quarantined facts are dropped gracefully). |
 
 ## MCP Client Configuration
-
-Start Cairn on the default port (`8787`, matching `BASE_URL=http://localhost:8787` in `.env.example`):
-
-```bash
-cd server && uv run uvicorn app.main:app --host 127.0.0.1 --port 8787
-```
-
-Create a dev API key (defaults to `--max-trust medium`; keys use the `ck_` prefix):
-
-```bash
-cd server && uv run python -m scripts.create_key --email you@example.com
-```
 
 > **Verification status:** Neither the Cursor nor the Claude Desktop client config snippet below was tested against live Cursor or Claude Desktop apps. The `/mcp` server itself was tested end-to-end against `uvicorn` using the official Python `mcp` SDK client (`ClientSession` + `streamable_http_client`).
 
@@ -60,3 +147,11 @@ cd server && uv run python -m scripts.create_key --email you@example.com
   }
 }
 ```
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Security & Trust Policy](docs/SECURITY.md)
+- [Originality & Attribution](docs/ORIGINALITY.md)
+- [Reviewer Summary](SUMMARY.md)
+- [Eval Report](reports/eval.md) & [Final Audit](reports/audit.md)
