@@ -1,4 +1,4 @@
-"""Pydantic v2 request, response, and service schemas for memory write operations."""
+"""Pydantic v2 request, response, and service schemas for memory write and read operations."""
 
 import re
 import uuid
@@ -16,6 +16,17 @@ MAX_CONTENT_CHARS = 20_000
 MAX_FACT_CHARS = 300
 MAX_FACTS_PER_ADD = 20
 MAX_CHUNK_CHARS = 4_000
+MAX_SEARCH_LIMIT = 50
+DEFAULT_SEARCH_LIMIT = 10
+PROFILE_ITEM_LIMIT = 20
+PROFILE_DYNAMIC_DAYS = 30
+
+
+def _validate_container_tag_value(value: str) -> str:
+    """Validate container_tag against the 1..64 allowed character pattern."""
+    if CONTAINER_TAG_RE.fullmatch(value) is None:
+        raise ValueError(f"container_tag must match {CONTAINER_TAG_PATTERN}")
+    return value
 
 
 class AddMemoryRequest(BaseModel):
@@ -38,9 +49,7 @@ class AddMemoryRequest(BaseModel):
     @classmethod
     def validate_container_tag(cls, value: str) -> str:
         """Validate container_tag against the 1..64 allowed character pattern."""
-        if CONTAINER_TAG_RE.fullmatch(value) is None:
-            raise ValueError(f"container_tag must match {CONTAINER_TAG_PATTERN}")
-        return value
+        return _validate_container_tag_value(value)
 
 
 class CreatedMemoryItem(BaseModel):
@@ -86,3 +95,80 @@ class MemoryEventItem(BaseModel):
     actor: str
     detail: dict[str, Any]
     created_at: datetime
+
+
+class SearchRequest(BaseModel):
+    """Caller payload for hybrid semantic + full-text memory search."""
+
+    q: str = Field(min_length=1)
+    container_tag: str = Field(default="default")
+    limit: int = Field(default=DEFAULT_SEARCH_LIMIT, ge=1, le=MAX_SEARCH_LIMIT)
+    include_unverified: bool = False
+
+    @field_validator("q")
+    @classmethod
+    def validate_q_not_blank(cls, value: str) -> str:
+        """Reject whitespace-only search queries without echoing caller text."""
+        if not value.strip():
+            raise ValueError("q must not be empty or whitespace only.")
+        return value
+
+    @field_validator("container_tag")
+    @classmethod
+    def validate_container_tag(cls, value: str) -> str:
+        """Validate container_tag against the 1..64 allowed character pattern."""
+        return _validate_container_tag_value(value)
+
+
+class SearchWhy(BaseModel):
+    """Per-result scoring breakdown for hybrid RRF, trust, and recency ranking."""
+
+    vector_rank: int | None
+    keyword_rank: int | None
+    rrf: float
+    trust_weight: float
+    recency_factor: float
+    final: float
+
+
+class SearchMemoryItem(BaseModel):
+    """Single ranked memory item returned from hybrid search."""
+
+    id: uuid.UUID
+    fact: str
+    kind: FactKind
+    source: SourceType
+    trust: TrustLevel
+    status: MemoryStatus
+    unverified: bool
+    is_instruction: bool = False
+    created_at: datetime
+    score: float
+    why: SearchWhy
+
+
+class SearchResult(BaseModel):
+    """Response payload for memory search queries."""
+
+    memories: list[SearchMemoryItem]
+
+
+class ProfileMemoryItem(BaseModel):
+    """Active memory item included in a user's static or dynamic profile."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    fact: str
+    kind: FactKind
+    source: SourceType
+    trust: TrustLevel
+    status: MemoryStatus
+    created_at: datetime
+
+
+class ProfileResult(BaseModel):
+    """Static (stable) and dynamic (recent) user profile memory slices."""
+
+    static: list[ProfileMemoryItem]
+    dynamic: list[ProfileMemoryItem]
