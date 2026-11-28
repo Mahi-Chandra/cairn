@@ -355,3 +355,39 @@ def test_key_auth_never_logs_secrets_or_authorization_header_t10(
     )
     for secret in forbidden_values:
         assert secret not in combined_logs
+
+
+def test_unexpected_exception_returns_fixed_500_and_sanitizes_uvicorn_logs_t10(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Rule T10: Unhandled exceptions return fixed 500 envelope and never log exception text."""
+    sentinel = "SENTINEL_UNHANDLED_FACT_TEXT_T10_abc123"
+    app = create_app()
+
+    @app.get("/_test/crash")
+    def crash_route() -> dict[str, str]:
+        raise RuntimeError(f"Secret context: {sentinel}")
+
+    with caplog.at_level(logging.DEBUG):
+        with TestClient(app, raise_server_exceptions=False) as client:
+            resp = client.get("/_test/crash")
+
+        assert resp.status_code == 500
+        assert resp.json() == {
+            "error": {"code": "internal_error", "message": "Internal server error."}
+        }
+        assert sentinel not in resp.text
+
+        # Simulate uvicorn.protocols.http.h11_impl logging the re-raised exception.
+        try:
+            raise RuntimeError(f"Secret context: {sentinel}")
+        except RuntimeError as exc:
+            logging.getLogger("uvicorn.error").error(
+                "Exception in ASGI application\n",
+                exc_info=(type(exc), exc, exc.__traceback__),
+            )
+
+    combined_logs = "\n".join([caplog.text, *(record.getMessage() for record in caplog.records)])
+    assert sentinel not in combined_logs
+    assert "RuntimeError" in combined_logs
+    assert "/_test/crash" in combined_logs

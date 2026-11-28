@@ -1,11 +1,19 @@
 """Domain exceptions and FastAPI JSON error-envelope handlers."""
 
+import logging
+from contextvars import ContextVar
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.providers.base import ExtractionFailedError, LLMUnavailableError, ProviderError
+
+logger = logging.getLogger(__name__)
+_last_unhandled_request_path: ContextVar[str | None] = ContextVar(
+    "_last_unhandled_request_path", default=None
+)
 
 _HTTP_ERROR_CODES: dict[int, str] = {
     400: "invalid_request",
@@ -148,9 +156,47 @@ def _handle_http_exception(_request: Request, exc: Exception) -> JSONResponse:
     return error_response(exc.status_code, code, message)
 
 
+def _handle_unexpected_exception(request: Request, exc: Exception) -> JSONResponse:
+    """Log only exception class and path, then return a fixed 500 internal_error envelope."""
+    path = request.url.path
+    _last_unhandled_request_path.set(path)
+    logger.error("Unhandled exception %s on path=%s", type(exc).__name__, path)
+    return error_response(500, "internal_error", "Internal server error.")
+
+
+class SanitizedUvicornErrorFilter(logging.Filter):
+    """Strip exception messages and tracebacks from uvicorn.error logs (T10)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Replace exception details on uvicorn.error records with class name and path only."""
+        if record.exc_info is not None:
+            exc_type, exc_val, _tb = record.exc_info
+            if exc_type is not None:
+                exc_name = exc_type.__name__
+            elif exc_val is not None:
+                exc_name = type(exc_val).__name__
+            else:
+                exc_name = "Exception"
+            path = getattr(record, "request_path", None) or _last_unhandled_request_path.get()
+            record.exc_info = None
+            record.exc_text = None
+            record.msg = "Unhandled exception %s on path=%s"
+            record.args = (exc_name, path or "unknown")
+        return True
+
+
+def install_uvicorn_error_filter() -> None:
+    """Attach SanitizedUvicornErrorFilter to uvicorn.error once."""
+    uv_logger = logging.getLogger("uvicorn.error")
+    if not any(isinstance(f, SanitizedUvicornErrorFilter) for f in uv_logger.filters):
+        uv_logger.addFilter(SanitizedUvicornErrorFilter())
+
+
 def register_exception_handlers(app: FastAPI) -> None:
-    """Register Cairn domain, provider, validation, and HTTP exception handlers on app."""
+    """Register Cairn domain, provider, validation, HTTP, and catch-all exception handlers."""
+    install_uvicorn_error_filter()
     app.add_exception_handler(CairnError, _handle_cairn_error)
     app.add_exception_handler(ProviderError, _handle_provider_error)
     app.add_exception_handler(RequestValidationError, _handle_validation_error)
     app.add_exception_handler(StarletteHTTPException, _handle_http_exception)
+    app.add_exception_handler(Exception, _handle_unexpected_exception)

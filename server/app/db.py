@@ -33,7 +33,7 @@ def _register_pgvector_on_connect(
 def create_db_engine(database_url: str | None = None) -> Engine:
     """Create a sync SQLAlchemy Engine with pre-ping and safe pgvector registration."""
     url = database_url if database_url is not None else get_settings().DATABASE_URL
-    engine = create_engine(url, pool_pre_ping=True)
+    engine = create_engine(url, pool_pre_ping=True, hide_parameters=True)
     event.listen(engine, "connect", _register_pgvector_on_connect)
     return engine
 

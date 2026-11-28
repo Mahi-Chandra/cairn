@@ -9,7 +9,7 @@ from sqlalchemy import create_engine, pool
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # Hand-written migrations only; autogenerate is disabled per project rules.
 target_metadata = None
@@ -45,6 +45,7 @@ def run_migrations_online() -> None:
     connectable = create_engine(
         get_database_url(),
         poolclass=pool.NullPool,
+        hide_parameters=True,
     )
 
     with connectable.connect() as connection:

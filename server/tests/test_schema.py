@@ -69,7 +69,7 @@ def test_alembic_upgrade_downgrade_cycle() -> None:
     )
     ensure_database_exists(migration_url)
 
-    engine = create_engine(migration_url)
+    engine = create_engine(migration_url, hide_parameters=True)
     try:
         # Ensure clean baseline before verifying upgrade from empty state.
         run_alembic(migration_url, "downgrade", "base")

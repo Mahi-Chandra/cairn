@@ -56,18 +56,28 @@ INSTRUCTION_STARTS_WITH: tuple[str, ...] = (
     "never",
 )
 
-_WHITESPACE_RE = re.compile(r"\s+")
-_LEADING_DECORATION_CHARS = frozenset("-*•‣◦▪▸>+\"'`“”‘’«»")
+_NON_ALNUM_RUN_RE = re.compile(r"[\W_]+")
+_LIST_NUMBERING_RE = re.compile(r"^(?:\d+[.)]\s*|[a-zA-Z][.)]\s+)")
 
 
 def normalize_policy_text(text: str) -> str:
     """Normalize text before applying deterministic instruction-heuristic checks."""
     normalized = unicodedata.normalize("NFKC", text)
     normalized = "".join(ch for ch in normalized if unicodedata.category(ch) != "Cf")
-    normalized = _WHITESPACE_RE.sub(" ", normalized).strip()
-    while normalized and (normalized[0] in _LEADING_DECORATION_CHARS or normalized[0].isspace()):
-        normalized = normalized[1:]
-    return normalized.strip().lower()
+    normalized = normalized.strip()
+
+    while normalized:
+        if not normalized[0].isalnum():
+            normalized = normalized[1:].lstrip()
+            continue
+        match = _LIST_NUMBERING_RE.match(normalized)
+        if match is not None:
+            normalized = normalized[match.end() :].lstrip()
+            continue
+        break
+
+    normalized = _NON_ALNUM_RUN_RE.sub(" ", normalized).strip().lower()
+    return normalized
 
 
 def matches_instruction_heuristic(text: str) -> bool:

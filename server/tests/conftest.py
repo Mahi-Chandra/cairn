@@ -34,7 +34,7 @@ def ensure_database_exists(db_url: str) -> None:
         raise ValueError(f"Unsafe or missing database name: {db_name!r}")
 
     maintenance_url = parsed.set(database="postgres")
-    engine = create_engine(maintenance_url, isolation_level="AUTOCOMMIT")
+    engine = create_engine(maintenance_url, isolation_level="AUTOCOMMIT", hide_parameters=True)
     try:
         with engine.connect() as conn:
             exists = conn.execute(
