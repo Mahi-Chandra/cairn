@@ -7,7 +7,7 @@ import re
 from app.config import EXPECTED_EMBED_DIM
 from app.providers.base import ExtractedFact, FactKind, JudgeVerdict
 
-_WORD_RE = re.compile(r"[a-z0-9']+")
+_WORD_RE = re.compile(r"[^\W_']+(?:'[^\W_']+)*")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 _WHITESPACE_RE = re.compile(r"\s+")
 

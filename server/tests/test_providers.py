@@ -3,13 +3,16 @@
 import json
 import logging
 import math
+import traceback
 from typing import Any
 
 import httpx
 import pytest
 import respx
+from fastapi.testclient import TestClient
 
 from app.config import EXPECTED_EMBED_DIM, Settings
+from app.main import create_app
 from app.providers.base import (
     ExtractedFact,
     ExtractionFailedError,
@@ -17,7 +20,7 @@ from app.providers.base import (
     JudgeResponse,
     LLMUnavailableError,
 )
-from app.providers.factory import get_provider
+from app.providers.factory import close_cached_provider, get_cached_provider, get_provider
 from app.providers.fake import FakeProvider
 from app.providers.ollama import OllamaProvider
 
@@ -101,6 +104,29 @@ def test_fake_provider_embed_word_overlap_similarity() -> None:
     sim_overlap = _cosine_similarity(base, overlapping)
     sim_disjoint = _cosine_similarity(base, disjoint)
     assert sim_overlap > sim_disjoint
+
+
+def test_fake_provider_embed_unicode_non_latin_distinct_vectors() -> None:
+    """FakeProvider.embed tokenizes non-Latin Unicode text into distinct vectors."""
+    provider = FakeProvider()
+    ru_a, ru_b, jp_a, jp_b, hi_a = provider.embed(
+        [
+            "Пользователь любит темную тему",
+            "Пользователь предпочитает кофе утром",
+            "東京 の 天気 は 晴れ です",
+            "大阪 の 電車 は 速い です",
+            "नमस्ते दुनिया कोडिंग पसंद है",
+        ]
+    )
+
+    assert ru_a != ru_b
+    assert jp_a != jp_b
+    assert ru_a != hi_a
+    # Overlapping Russian prefix yields higher similarity than unrelated Japanese text.
+    assert _cosine_similarity(ru_a, ru_b) > _cosine_similarity(ru_a, jp_a)
+    for vec in (ru_a, ru_b, jp_a, jp_b, hi_a):
+        assert len(vec) == EXPECTED_EMBED_DIM
+        assert _l2_norm(vec) == pytest.approx(1.0, abs=1e-9)
 
 
 def test_fake_provider_extract_splits_and_classifies_kind() -> None:
@@ -457,15 +483,21 @@ def test_providers_never_log_input_or_output_t10(caplog: pytest.LogCaptureFixtur
                     _chat_ok_response(f"still bad {sentinel}"),
                 ]
             )
-            with pytest.raises(ExtractionFailedError):
+            with pytest.raises(ExtractionFailedError) as exc_info:
                 ollama.extract(sentinel)
+            formatted_tb = "".join(traceback.format_exception(exc_info.value))
+            assert sentinel not in formatted_tb
+            assert sentinel not in str(exc_info.value)
 
         with respx.mock() as respx_mock:
             respx_mock.post(f"{OLLAMA_BASE_URL}/api/chat").mock(
                 return_value=httpx.Response(503, text=f"unavailable {sentinel}")
             )
-            with pytest.raises(LLMUnavailableError):
+            with pytest.raises(LLMUnavailableError) as unavail_info:
                 ollama.judge(sentinel, f"other {sentinel}")
+            formatted_unavail_tb = "".join(traceback.format_exception(unavail_info.value))
+            assert sentinel not in formatted_unavail_tb
+            assert sentinel not in str(unavail_info.value)
     finally:
         ollama.close()
 
@@ -474,9 +506,74 @@ def test_providers_never_log_input_or_output_t10(caplog: pytest.LogCaptureFixtur
         assert sentinel not in record.getMessage()
 
 
+def test_ollama_provider_404_maps_to_llm_unavailable_pull_hint() -> None:
+    """HTTP 404 from /api/embed or /api/chat maps to LLMUnavailableError with ollama pull hint."""
+    provider = _make_ollama_provider(embed_dim=2)
+    try:
+        with respx.mock() as respx_mock:
+            embed_route = respx_mock.post(f"{OLLAMA_BASE_URL}/api/embed").mock(
+                return_value=httpx.Response(404, json={"error": "model not found"})
+            )
+            with pytest.raises(LLMUnavailableError) as embed_exc:
+                provider.embed(["hello"])
+            assert embed_route.call_count == 1
+            assert embed_exc.value.code == "llm_unavailable"
+            assert "model not available, run ollama pull" in str(embed_exc.value)
+
+        with respx.mock() as respx_mock:
+            chat_route = respx_mock.post(f"{OLLAMA_BASE_URL}/api/chat").mock(
+                return_value=httpx.Response(404, json={"error": "model not found"})
+            )
+            with pytest.raises(LLMUnavailableError) as chat_exc:
+                provider.extract("Alice prefers Python.")
+            assert chat_route.call_count == 1
+            assert chat_exc.value.code == "llm_unavailable"
+            assert "model not available, run ollama pull" in str(chat_exc.value)
+    finally:
+        provider.close()
+
+
 # ---------------------------------------------------------------------------
-# Factory test
+# Factory & lifecycle tests
 # ---------------------------------------------------------------------------
+
+
+def test_cached_provider_lifecycle_closes_on_app_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """get_cached_provider caches one instance and lifespan closes it at app shutdown."""
+    close_cached_provider()
+    created: list[OllamaProvider] = []
+    closed_flags: list[bool] = []
+
+    class TrackingOllamaProvider(OllamaProvider):
+        def close(self) -> None:
+            closed_flags.append(True)
+            super().close()
+
+    def fake_get_provider(settings: Settings | None = None) -> TrackingOllamaProvider:
+        del settings
+        inst = TrackingOllamaProvider(
+            base_url=OLLAMA_BASE_URL,
+            embed_model="nomic-embed-text",
+            extract_model="llama3.2",
+            embed_dim=EXPECTED_EMBED_DIM,
+        )
+        created.append(inst)
+        return inst
+
+    monkeypatch.setattr("app.providers.factory.get_provider", fake_get_provider)
+
+    with TestClient(create_app()) as client:
+        assert client.get("/healthz").status_code == 200
+        first = get_cached_provider()
+        second = get_cached_provider()
+        assert first is second
+        assert len(created) == 1
+        assert closed_flags == []
+
+    assert closed_flags == [True]
+    assert get_cached_provider.cache_info().currsize == 0
 
 
 def test_get_provider_selects_from_settings() -> None:

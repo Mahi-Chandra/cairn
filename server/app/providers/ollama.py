@@ -90,6 +90,7 @@ class OllamaProvider:
         response = self._post(
             endpoint,
             {"model": self.embed_model, "input": texts},
+            model_name=self.embed_model,
         )
         if not response.is_success:
             logger.warning("Ollama %s failed with status=%d", endpoint, response.status_code)
@@ -101,7 +102,7 @@ class OllamaProvider:
             payload: object = response.json()
         except ValueError as exc:
             logger.warning("Ollama %s returned invalid JSON (%s)", endpoint, type(exc).__name__)
-            raise ExtractionFailedError("Ollama embed response was not valid JSON.") from exc
+            raise ExtractionFailedError("Ollama embed response was not valid JSON.") from None
 
         return self._parse_embeddings(payload, expected_count=len(texts))
 
@@ -124,14 +125,24 @@ class OllamaProvider:
         )
         return parsed.verdict
 
-    def _post(self, endpoint: str, payload: dict[str, object]) -> httpx.Response:
+    def _post(
+        self,
+        endpoint: str,
+        payload: dict[str, object],
+        *,
+        model_name: str,
+    ) -> httpx.Response:
         """Send a POST request to Ollama and map transport/availability errors."""
         url = f"{self.base_url}{endpoint}"
         try:
             response = self._client.post(url, json=payload)
         except (httpx.TimeoutException, httpx.ConnectError, httpx.TransportError) as exc:
             logger.warning("Ollama %s unavailable (%s)", endpoint, type(exc).__name__)
-            raise LLMUnavailableError("Ollama provider is unavailable.") from exc
+            raise LLMUnavailableError("Ollama provider is unavailable.") from None
+
+        if response.status_code == 404:
+            logger.warning("Ollama %s model not found (status=404)", endpoint)
+            raise LLMUnavailableError(f"Ollama model not available, run ollama pull {model_name}.")
 
         if response.status_code in _UNAVAILABLE_STATUS_CODES:
             logger.warning("Ollama %s unavailable (status=%d)", endpoint, response.status_code)
@@ -184,18 +195,14 @@ class OllamaProvider:
             "options": {"temperature": 0},
         }
 
-        last_error: Exception | None = None
         for attempt in range(_MAX_CHAT_ATTEMPTS):
-            response = self._post(endpoint, request_payload)
+            response = self._post(endpoint, request_payload, model_name=self.extract_model)
             if not response.is_success:
                 logger.warning(
                     "Ollama %s failed status=%d attempt=%d",
                     endpoint,
                     response.status_code,
                     attempt + 1,
-                )
-                last_error = ExtractionFailedError(
-                    f"Ollama chat request failed with HTTP status {response.status_code}."
                 )
                 continue
 
@@ -209,9 +216,8 @@ class OllamaProvider:
                     type(exc).__name__,
                     attempt + 1,
                 )
-                last_error = exc
 
-        raise ExtractionFailedError("Ollama chat response failed validation.") from last_error
+        raise ExtractionFailedError("Ollama chat response failed validation.") from None
 
     @staticmethod
     def _extract_message_content(response: httpx.Response) -> str:

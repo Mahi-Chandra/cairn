@@ -38,3 +38,10 @@ Architectural and tooling decisions made during the Cairn build.
 - **Instruction Heuristic Sharing Note**: `FakeProvider` defines the Part 6.4 instruction heuristic in Step 2 because `app/memory/policy.py` is created in Step 3. In Step 3, `FakeProvider` will import the canonical heuristic from `app/memory/policy.py` so the rule exists in only one place.
 - **`FakeProvider` Empty-Text Embedding Fallback**: When an input text contains zero word tokens, `FakeProvider.embed` returns `[1.0, 0.0, ...]` instead of a zero vector so pgvector cosine distance (`<=>`) never evaluates to `NaN`.
 - **T10 Logging Discipline**: Neither `FakeProvider` nor `OllamaProvider` logs input text, fact text, or model output; `OllamaProvider` warnings log only the endpoint path, error class, HTTP status, and attempt index.
+
+## Pre-Step 3 Fixes
+- **Sanitized Exception Chaining (`from None`)**: `OllamaProvider` now raises `ExtractionFailedError` and `LLMUnavailableError` with `from None` (dropping `ValidationError` / `JSONDecodeError` / transport exception causes) so raw untrusted input or malformed model output cannot leak through Pydantic's `input_value` in formatted tracebacks (T10).
+- **HTTP 404 Model Pull Mapping**: HTTP 404 from Ollama `/api/embed` or `/api/chat` maps immediately to `LLMUnavailableError` with a `"model not available, run ollama pull"` hint rather than retrying as `ExtractionFailedError`.
+- **Unicode-Aware `FakeProvider` Tokenization**: Updated `FakeProvider.embed` word regex to `[^\W_']+(?:'[^\W_']+)*` so non-Latin scripts (e.g., Cyrillic, Japanese, Devanagari) tokenize into distinct embeddings.
+- **Singleton Provider Lifecycle**: Added `get_cached_provider()` (`@lru_cache(maxsize=1)`) and `close_cached_provider()` in `app/providers/factory.py`, wired into FastAPI `lifespan` in `app/main.py` to create one provider per app lifecycle and close owned `httpx.Client` resources on shutdown.
+- **Manual Ollama Smoke Script**: Added `server/scripts/ollama_smoke.py` (outside `tests/` so pytest does not collect it) to exercise real `embed`, `extract`, and `judge` calls while printing only counts and verdicts, never text.

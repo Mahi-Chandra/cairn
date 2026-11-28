@@ -6,14 +6,19 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import get_settings, validate_startup_settings
+from app.providers.factory import close_cached_provider, get_cached_provider
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Validate startup configuration on application boot."""
+    """Validate startup configuration and manage provider lifecycle."""
     settings = get_settings()
     validate_startup_settings(settings)
-    yield
+    get_cached_provider()
+    try:
+        yield
+    finally:
+        close_cached_provider()
 
 
 def create_app() -> FastAPI:
