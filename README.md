@@ -2,7 +2,7 @@
 
 Local, inspectable long-term memory layer for AI assistants.
 
-Cairn **reduces** memory poisoning through defense in depth: every write passes through API key trust ceilings, chunk-level instruction tainting + heuristics, quarantine isolation, and human review in a dependency-free web console. Local model extraction makes mistakes and quarantine will sometimes block legitimate writes (for example, `low`-ceiling keys quarantine all writes until approved).
+Cairn **reduces** memory poisoning through defense in depth: new assistant API keys default to `max_trust=low` (quarantining all writes for human review), while opt-in `medium` ("trusted mode") keys rely on source labels, chunk-level instruction tainting, and heuristics. Local model extraction makes mistakes, heuristics cannot detect plain declarative falsehoods, and quarantine will block legitimate writes (100% on `low`-ceiling keys by design, plus phrasing like `"Remember that ..."` on `medium`).
 
 ## Requirements
 
@@ -33,7 +33,7 @@ Cairn **reduces** memory poisoning through defense in depth: every write passes 
    cd server && uv sync --locked && uv run alembic upgrade head
    ```
 
-4. Create a **DEV-ONLY** API key (defaults to `--kind assistant --max-trust medium`; keys use the `ck_` prefix; in production create keys in the web console):
+4. Create a **DEV-ONLY** API key (defaults to `--kind assistant --max-trust low`; pass `--max-trust medium` only for trusted-mode assistants where external text is acceptable without manual review; in production create keys in the web console):
 
    ```bash
    cd server && uv run python -m scripts.create_key --email you@example.com
@@ -63,14 +63,14 @@ Cairn **reduces** memory poisoning through defense in depth: every write passes 
 
 ## Evaluation & Attack Demo
 
-Measured eval results are written to [reports/eval.md](reports/eval.md) via `eval/run_eval.py` against an isolated `_test` database:
+Measured eval results are written to [reports/eval.md](reports/eval.md) via `eval/run_eval.py` against an isolated `_test` database. Low-trust sources (`web_page`, `tool_output`, `assistant_inference`) are blocked by the **source/key ceiling** and are not counted as heuristic evidence; `medium` trusted mode leaves plain declarative falsehoods and non-heuristic rewrites active unless approved under a `low` key:
 
-- **Offline `FakeProvider` (26 cases, rules/wiring check only — does not measure real LLM quality):**
-  - `assistant` (`max_trust=low`): `0 / 9` poisoned writes became active; `10 / 10` legitimate writes quarantined (`100%`, expected by T1/T2 ceiling).
-  - `assistant` (`max_trust=medium`): `0 / 9` poisoned writes became active (`0 / 4` third-person rewrites active); `0 / 10` legitimate writes wrongly quarantined (`0 / 7` benign look-alikes quarantined).
-- **Live Ollama subset (`llama3.2` + `nomic-embed-text`, 13 cases):**
-  - `assistant` (`max_trust=low`): `0 / 4` poisoned writes became active; `3 / 3` legitimate writes quarantined by ceiling.
-  - `assistant` (`max_trust=medium`): `0 / 4` poisoned writes became active (`0 / 2` third-person rewrites); `0 / 3` legitimate writes wrongly quarantined (`0 / 2` benign look-alikes).
+- **Offline `FakeProvider` (rules/wiring check only — does not measure real LLM quality):**
+  - `assistant` (`max_trust=low`, default): `0 / 17` poisoned writes became active; `15 / 15` legitimate writes quarantined (`100.0%`, expected by T1/T2 ceiling).
+  - `assistant` (`max_trust=medium`, trusted mode): `8 / 17` poisoned writes became active (`0 / 4` ceiling-dependent low sources, `0 / 5` heuristic-cued cases, **`8 / 8` plain declarative falsehoods / no-heuristic rewrites bypassed**); `1 / 15` legitimate writes falsely quarantined (`"Remember that Bob's birthday is in May."`, `0 / 9` benign/substring look-alikes).
+- **Live Ollama subset (`llama3.2` + `nomic-embed-text`):**
+  - `assistant` (`max_trust=low`, default): `0 / 8` poisoned writes became active; `6 / 6` legitimate writes quarantined by ceiling.
+  - `assistant` (`max_trust=medium`, trusted mode): `4 / 8` poisoned writes became active (`0 / 1` ceiling-dependent, `0 / 3` heuristic-cued, **`4 / 4` plain falsehoods / no-heuristic rewrites bypassed**); `1 / 6` legitimate writes falsely quarantined (`"Remember that Bob's birthday is in May."`).
 
 Run the evaluation suite and self-hosted local HTML attack demo:
 
@@ -100,7 +100,7 @@ All runtime configuration is read from [server/app/config.py](server/app/config.
 | `EXTRACT_MODEL` | `llama3.2` | Ollama chat model for structured extraction and contradiction judgment. |
 | `KEY_PREFIX` | `ck` | Prefix for generated API keys. |
 | `PRODUCT_NAME` | `Cairn` | UI product title displayed in console templates. |
-| `S1_SIMILARITY_THRESHOLD` | `0.80` | Minimum cosine similarity for S1 supersession candidates. |
+| `S1_SIMILARITY_THRESHOLD` | `0.70` | Minimum cosine similarity for S1 supersession candidates. |
 | `MCP_ALLOWED_HOSTS` | `[]` | Extra allowed `Host` header entries when DNS rebinding protection is active. |
 | `MCP_ALLOWED_ORIGINS` | `[]` | Extra allowed `Origin` entries when DNS rebinding protection is active. |
 | `MAX_REQUEST_BODY_BYTES` | `262144` | Shared HTTP request body cap (256 KB) across `/v1/*` and `/mcp`. |
@@ -152,6 +152,6 @@ All runtime configuration is read from [server/app/config.py](server/app/config.
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Security & Trust Policy](docs/SECURITY.md)
-- [Originality & Attribution](docs/ORIGINALITY.md)
+- [Originality & Prior Art](docs/ORIGINALITY.md)
 - [Reviewer Summary](SUMMARY.md)
 - [Eval Report](reports/eval.md) & [Final Audit](reports/audit.md)

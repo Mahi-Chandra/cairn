@@ -58,6 +58,11 @@
       {% endfor %}
     </tbody>
   </table>
+  {% if next_page_url %}
+  <p>
+    <a href="{{ next_page_url }}">Next page &rarr;</a>
+  </p>
+  {% endif %}
   {% else %}
   <p class="muted">No quarantined memories awaiting review.</p>
   {% endif %}

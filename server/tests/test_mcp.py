@@ -269,15 +269,15 @@ def test_mcp_initialize_and_tool_discovery(
     assert "web_page" in add_desc
     assert "tool_output" in add_desc
 
-    # Verify scripts/create_key.py defaults max_trust to medium and uses ck_ prefix.
+    # Verify scripts/create_key.py defaults max_trust to low and uses ck_ prefix.
     default_uid, _prefix, default_raw_key = seed_dev_api_key(email="default-trust@example.com")
     assert default_raw_key.startswith("ck_")
     session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
     with session_factory() as db:
         key_row = db.execute(select(ApiKey).where(ApiKey.user_id == default_uid)).scalar_one()
-        assert key_row.max_trust == "medium"
+        assert key_row.max_trust == "low"
 
-    assert get_settings().S1_SIMILARITY_THRESHOLD == 0.80
+    assert get_settings().S1_SIMILARITY_THRESHOLD == 0.70
 
 
 def test_mcp_e2e_lifecycle_and_t9_wrapping(

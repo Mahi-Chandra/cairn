@@ -778,24 +778,24 @@ def test_low_effective_trust_instruction_uses_low_effective_trust_reason(
     assert med_event.detail["reason"] == "instruction_requires_high_trust"
 
 
-def test_supersession_similarity_boundary_080_included_079_excluded_s1(
+def test_supersession_similarity_boundary_070_included_069_excluded_s1(
     db_session: Session,
 ) -> None:
-    """S1 boundary: cosine similarity 0.80 is included and 0.79 is excluded."""
+    """S1 boundary: cosine similarity 0.70 is included and 0.69 is excluded."""
     principal = _create_user_and_principal(db_session, max_trust="high")
-    mem_080 = _insert_memory(
+    mem_070 = _insert_memory(
         db_session,
         user_id=principal.user_id,
         container_tag="boundary",
-        fact="Exactly 0.80 similarity",
-        embedding=_cosine_vector(0.80),
+        fact="Exactly 0.70 similarity",
+        embedding=_cosine_vector(0.70),
     )
     _insert_memory(
         db_session,
         user_id=principal.user_id,
         container_tag="boundary",
-        fact="Just below 0.79 similarity",
-        embedding=_cosine_vector(0.79),
+        fact="Just below 0.69 similarity",
+        embedding=_cosine_vector(0.69),
     )
     db_session.commit()
 
@@ -805,25 +805,25 @@ def test_supersession_similarity_boundary_080_included_079_excluded_s1(
         "boundary",
         _cosine_vector(1.0),
     )
-    assert [c.id for c in candidates] == [mem_080.id]
+    assert [c.id for c in candidates] == [mem_070.id]
 
 
 def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: Session) -> None:
-    """S1 & T11: enforce cosine sim >=0.80, top-5 cap, and user/container/status scoping."""
+    """S1 & T11: enforce cosine sim >=0.70, top-5 cap, and user/container/status scoping."""
     principal_a = _create_user_and_principal(db_session, max_trust="high", suffix="usera")
     principal_b = _create_user_and_principal(db_session, max_trust="high", suffix="userb")
 
-    # Below-threshold active memory in same user/container (sim 0.79 < 0.80).
+    # Below-threshold active memory in same user/container (sim 0.69 < 0.70).
     _insert_memory(
         db_session,
         user_id=principal_a.user_id,
         container_tag="work",
-        fact="Below threshold 0.79",
-        embedding=_cosine_vector(0.79),
+        fact="Below threshold 0.69",
+        embedding=_cosine_vector(0.69),
     )
 
     # 7 above-threshold active memories in same user/container.
-    sims = [0.81, 0.85, 0.88, 0.91, 0.94, 0.97, 0.99]
+    sims = [0.72, 0.77, 0.82, 0.86, 0.90, 0.95, 0.99]
     for sim in sims:
         _insert_memory(
             db_session,
@@ -875,10 +875,10 @@ def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: S
     )
     assert [c.fact for c in direct_candidates] == [
         "Candidate sim 0.99",
-        "Candidate sim 0.97",
-        "Candidate sim 0.94",
-        "Candidate sim 0.91",
-        "Candidate sim 0.88",
+        "Candidate sim 0.95",
+        "Candidate sim 0.90",
+        "Candidate sim 0.86",
+        "Candidate sim 0.82",
     ]
 
     spy = SpyProvider(
@@ -900,10 +900,10 @@ def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: S
     judged_existing = [existing for _new, existing in spy.judge_calls]
     assert judged_existing == [
         "Candidate sim 0.99",
-        "Candidate sim 0.97",
-        "Candidate sim 0.94",
-        "Candidate sim 0.91",
-        "Candidate sim 0.88",
+        "Candidate sim 0.95",
+        "Candidate sim 0.90",
+        "Candidate sim 0.86",
+        "Candidate sim 0.82",
     ]
 
     for untouched in (other_container_mem, other_user_mem, quarantined_mem, superseded_mem):
@@ -1215,6 +1215,34 @@ def test_forget_memory_ceiling_cross_user_and_events_preserved_t8_t11_s5(
         f"key:{principal_high.key_id}",
     ]
     assert all(e.memory_id is None for e in events)
+    assert db_session.get(RawInput, res_med.raw_input_id) is None
+    assert db_session.get(RawInput, res_high.raw_input_id) is None
+
+    # Multi-fact raw_input stays while any referencing memory remains, then deletes on last forget.
+    multi_res = add_memories(
+        db_session,
+        principal=principal_high,
+        provider=SpyProvider(
+            extract_fn=lambda _t: [
+                ExtractedFact(fact="Fact one from shared raw.", is_instruction=False),
+                ExtractedFact(fact="Fact two from shared raw.", is_instruction=False),
+            ],
+            embed_fn=lambda texts: [_cosine_vector(0.1 * (idx + 1)) for idx, _ in enumerate(texts)],
+        ),
+        content="Shared raw input text.",
+        source="user_message",
+        container_tag="shared-raw",
+    )
+    assert len(multi_res.memories) == 2
+    assert db_session.get(RawInput, multi_res.raw_input_id) is not None
+    forget_as_console(
+        db_session, user_id=principal_high.user_id, memory_id=multi_res.memories[0].id
+    )
+    assert db_session.get(RawInput, multi_res.raw_input_id) is not None
+    forget_as_console(
+        db_session, user_id=principal_high.user_id, memory_id=multi_res.memories[1].id
+    )
+    assert db_session.get(RawInput, multi_res.raw_input_id) is None
 
 
 def test_memory_events_never_contain_fact_text_t10(db_session: Session) -> None:

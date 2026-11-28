@@ -33,8 +33,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-trust",
         choices=tuple(TRUST_ORDER.keys()),
-        default="medium",
-        help="Trust ceiling for the API key (low, medium, high; default: medium).",
+        default="low",
+        help=(
+            "Trust ceiling for the API key (low, medium, high; default: low; "
+            "medium is trusted mode: external text can become active without review)."
+        ),
     )
     return parser
 
@@ -45,7 +48,7 @@ def seed_dev_api_key(
     name: str | None = None,
     key_name: str = "dev-key",
     kind: KeyKind = "assistant",
-    max_trust: TrustLevel = "medium",
+    max_trust: TrustLevel = "low",
 ) -> tuple[uuid.UUID, str, str]:
     """Find or create a dev user by email, mint one API key, commit, and return (user_id, prefix, raw_key)."""
     db = get_session_factory()()

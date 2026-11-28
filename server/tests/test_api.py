@@ -689,7 +689,8 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
                 raw_count = len(
                     db.execute(select(RawInput).where(RawInput.user_id == uid_a)).scalars().all()
                 )
-                assert raw_count == 6
+                # Deleting first_id deleted its unreferenced raw_inputs row (6 created - 1 forgotten = 5).
+                assert raw_count == 5
     finally:
         reset_rate_limiter()
         close_cached_provider()

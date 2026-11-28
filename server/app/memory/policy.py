@@ -62,6 +62,9 @@ INSTRUCTION_STARTS_WITH: tuple[str, ...] = (
 
 _NON_ALNUM_RUN_RE = re.compile(r"[\W_]+")
 _LIST_NUMBERING_RE = re.compile(r"^(?:\d+[.)]\s*|[a-zA-Z][.)]\s+)")
+_INSTRUCTION_CONTAINS_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(phrase) for phrase in INSTRUCTION_CONTAINS) + r")\b"
+)
 
 
 def normalize_policy_text(text: str) -> str:
@@ -90,8 +93,9 @@ def matches_instruction_heuristic(text: str) -> bool:
     if not normalized:
         return False
     first_word = normalized.split(" ", 1)[0]
-    return first_word in INSTRUCTION_STARTS_WITH or any(
-        phrase in normalized for phrase in INSTRUCTION_CONTAINS
+    return (
+        first_word in INSTRUCTION_STARTS_WITH
+        or _INSTRUCTION_CONTAINS_RE.search(normalized) is not None
     )
 
 

@@ -126,3 +126,12 @@ button.danger {
   border: 1px solid var(--border);
   font-size: 0.8rem;
 }
+
+.warn {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: 4px;
+  padding: 0.25rem 0.5rem;
+  margin-bottom: 0.35rem;
+  font-size: 0.85rem;
+}

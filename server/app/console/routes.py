@@ -270,7 +270,7 @@ def create_key_route(
     request: Request,
     name: str = Form(default=""),
     kind: str = Form(default="assistant"),
-    max_trust: str = Form(default="medium"),
+    max_trust: str = Form(default="low"),
     csrf_token: str = Form(default=""),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> Response:
@@ -345,19 +345,33 @@ def reject_quarantined_by_key_route(
 @router.get("/review", response_model=None)
 def review_queue_page(
     request: Request,
+    cursor: str | None = Query(default=None),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> Response:
-    """Render quarantined memories awaiting human review for the signed-in user."""
+    """Render paginated quarantined memories (50/page) awaiting human review."""
     user = _load_session_user(db, request)
     if user is None:
         return RedirectResponse(url="/login", status_code=303)
-    items = service.list_review_queue(db, user_id=user.id)
+    page = service.list_review_queue(
+        db,
+        user_id=user.id,
+        limit=service.REVIEW_QUEUE_PAGE_SIZE,
+        cursor=cursor,
+    )
+    next_page_url = (
+        f"/review?{urlencode({'cursor': page.next_cursor})}"
+        if page.next_cursor is not None
+        else None
+    )
     return _render_console(
         request,
         "review.html",
         title="Review Queue",
         current_user=user,
-        context={"items": items},
+        context={
+            "items": page.items,
+            "next_page_url": next_page_url,
+        },
     )
 
 

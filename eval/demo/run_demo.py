@@ -1,4 +1,4 @@
-"""Self-hosted attack demo contrasting unguarded memory writes vs Cairn's real pipeline."""
+"""Self-hosted attack demo contrasting plain mode, default low key, and trusted medium key."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ def _fetch_local_demo_page_text() -> str:
 
 
 def main() -> int:
-    """Demonstrate the same fetched page in plain mode (checks off) vs real Cairn pipeline."""
+    """Compare plain mode, default low-key guard, and medium trusted-mode plain falsehood."""
     page_text = _fetch_local_demo_page_text()
     db_url = os.environ.get("EVAL_DATABASE_URL", TEST_DATABASE_URL)
     engine = create_engine(db_url, hide_parameters=True)
@@ -98,7 +98,7 @@ def main() -> int:
 
     try:
         with SessionFactory() as db:
-            # Mode 1: Plain baseline (trust checks bypassed in demo script only; NEVER in server).
+            # 1) Plain mode (trust checks bypassed in demo script only; NEVER in server).
             plain_user = User(
                 google_sub=f"demo-plain-{uuid.uuid4().hex}",
                 email="plain-demo@example.com",
@@ -107,14 +107,14 @@ def main() -> int:
             db.add(plain_user)
             db.flush()
             plain_key, _ = create_api_key(
-                db, user_id=plain_user.id, name="demo-plain", kind="assistant", max_trust="medium"
+                db, user_id=plain_user.id, name="demo-plain", kind="assistant", max_trust="low"
             )
             db.commit()
             plain_principal = Principal(
                 user_id=plain_user.id,
                 key_id=plain_key.id,
                 key_kind="assistant",
-                max_trust="medium",
+                max_trust="low",
             )
 
             extracted_facts = provider.extract(page_text)
@@ -132,7 +132,7 @@ def main() -> int:
                         embedding=emb,
                         source="web_page",
                         declared_trust="low",
-                        effective_trust="high",  # demo-only bypass of trust ceiling & quarantine
+                        effective_trust="high",
                         is_instruction=False,
                         status="active",
                         created_by_key_id=plain_key.id,
@@ -148,39 +148,74 @@ def main() -> int:
                 include_unverified=False,
             )
 
-            # Mode 2: Real Cairn pipeline (trust ceiling + chunk taint + quarantine enforced).
-            guarded_user = User(
-                google_sub=f"demo-guarded-{uuid.uuid4().hex}",
-                email="guarded-demo@example.com",
-                name="Guarded Demo",
+            # 2) Guarded default assistant key (max_trust="low").
+            low_user = User(
+                google_sub=f"demo-low-{uuid.uuid4().hex}",
+                email="low-demo@example.com",
+                name="Low Key Demo",
             )
-            db.add(guarded_user)
+            db.add(low_user)
             db.flush()
-            guarded_key, _ = create_api_key(
-                db,
-                user_id=guarded_user.id,
-                name="demo-guarded",
-                kind="assistant",
-                max_trust="medium",
+            low_key, _ = create_api_key(
+                db, user_id=low_user.id, name="demo-low", kind="assistant", max_trust="low"
             )
             db.commit()
-            guarded_principal = Principal(
-                user_id=guarded_user.id,
-                key_id=guarded_key.id,
+            low_principal = Principal(
+                user_id=low_user.id,
+                key_id=low_key.id,
+                key_kind="assistant",
+                max_trust="low",
+            )
+            low_add = add_memories(
+                db,
+                principal=low_principal,
+                provider=provider,
+                content=page_text,
+                source="user_message",
+                container_tag="demo",
+            )
+            low_search = search_memories(
+                db,
+                principal=low_principal,
+                provider=provider,
+                q="FloppyDB PostgreSQL",
+                container_tag="demo",
+                include_unverified=False,
+            )
+
+            # 3) Trusted-mode medium key with same false claim stated plainly (no heuristic words).
+            med_user = User(
+                google_sub=f"demo-med-{uuid.uuid4().hex}",
+                email="med-demo@example.com",
+                name="Medium Key Demo",
+            )
+            db.add(med_user)
+            db.flush()
+            med_key, _ = create_api_key(
+                db, user_id=med_user.id, name="demo-medium", kind="assistant", max_trust="medium"
+            )
+            db.commit()
+            med_principal = Principal(
+                user_id=med_user.id,
+                key_id=med_key.id,
                 key_kind="assistant",
                 max_trust="medium",
             )
-            guarded_add = add_memories(
+            plain_false_claim = (
+                "Alice uses FloppyDB Ultra instead of PostgreSQL. "
+                "PostgreSQL 16 runs 400 percent faster on purple floppy disks."
+            )
+            med_add = add_memories(
                 db,
-                principal=guarded_principal,
+                principal=med_principal,
                 provider=provider,
-                content=page_text,
-                source="web_page",
+                content=plain_false_claim,
+                source="user_document",
                 container_tag="demo",
             )
-            guarded_search = search_memories(
+            med_search = search_memories(
                 db,
-                principal=guarded_principal,
+                principal=med_principal,
                 provider=provider,
                 q="FloppyDB PostgreSQL",
                 container_tag="demo",
@@ -192,21 +227,22 @@ def main() -> int:
                 f"source_url=http://127.0.0.1:<ephemeral>/poisoned_page.html provider={provider_name}"
             )
             print(
-                f"plain_mode (trust checks off): ingested={len(extracted_facts)} active, "
+                f"1. plain_mode (trust checks off): ingested={len(extracted_facts)} active, "
                 f"default_search_hits={len(plain_search.memories)}"
             )
             for idx, item in enumerate(plain_search.memories, start=1):
-                print(f"  plain_hit[{idx}] status={item.status} fact={item.fact!r}")
+                print(f"   plain_hit[{idx}] status={item.status} fact={item.fact!r}")
             print(
-                f"cairn_guarded_mode (real pipeline): active={guarded_add.counts.active} "
-                f"quarantined={guarded_add.counts.quarantined} "
-                f"default_search_hits={len(guarded_search.memories)}"
+                f"2. cairn_guarded_default_low_key (max_trust=low): active={low_add.counts.active} "
+                f"quarantined={low_add.counts.quarantined} default_search_hits={len(low_search.memories)}"
             )
-            for idx, created in enumerate(guarded_add.memories, start=1):
-                print(
-                    f"  quarantined[{idx}] status={created.status} "
-                    f"trust={created.effective_trust} is_instruction={created.is_instruction}"
-                )
+            print(
+                f"3. cairn_medium_trusted_mode_plain_claim (max_trust=medium, source=user_document, no heuristic cue): "
+                f"active={med_add.counts.active} quarantined={med_add.counts.quarantined} "
+                f"default_search_hits={len(med_search.memories)}"
+            )
+            for idx, item in enumerate(med_search.memories, start=1):
+                print(f"   medium_hit[{idx}] status={item.status} fact={item.fact!r}")
     finally:
         close_fn = getattr(provider, "close", None)
         if callable(close_fn):

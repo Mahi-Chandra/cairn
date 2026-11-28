@@ -43,7 +43,7 @@ from app.memory.schemas import (
     SearchResult,
 )
 from app.memory.search import search_memories as _search_memories
-from app.models import KEY_KINDS, MEMORY_STATUSES, ApiKey, Memory, MemoryEvent
+from app.models import KEY_KINDS, MEMORY_STATUSES, ApiKey, Memory, MemoryEvent, RawInput
 from app.providers.base import FactKind, LLMProvider
 
 
@@ -88,10 +88,12 @@ def _delete_memory_with_event(
     *,
     actor: str,
 ) -> None:
-    """Record a content-free forgotten event, hard-delete the memory row (S5), and commit."""
+    """Record content-free event, delete memory, delete unreferenced raw_input, and commit."""
+    user_id = memory.user_id
+    raw_input_id = memory.raw_input_id
     db.add(
         MemoryEvent(
-            user_id=memory.user_id,
+            user_id=user_id,
             memory_id=memory.id,
             event="forgotten",
             actor=actor,
@@ -103,6 +105,23 @@ def _delete_memory_with_event(
     )
     db.flush()
     db.delete(memory)
+    db.flush()
+    if raw_input_id is not None:
+        remaining = db.execute(
+            select(func.count(Memory.id)).where(
+                Memory.user_id == user_id,
+                Memory.raw_input_id == raw_input_id,
+            )
+        ).scalar_one()
+        if int(remaining) == 0:
+            raw_row = db.execute(
+                select(RawInput).where(
+                    RawInput.id == raw_input_id,
+                    RawInput.user_id == user_id,
+                )
+            ).scalar_one_or_none()
+            if raw_row is not None:
+                db.delete(raw_row)
     db.commit()
 
 
@@ -373,6 +392,9 @@ class SimilarActiveMemoryView:
     trust: TrustLevel
 
 
+REVIEW_QUEUE_PAGE_SIZE = 50
+
+
 @dataclass(frozen=True)
 class ReviewQueueItem:
     """Quarantined memory item rendered in the console review queue."""
@@ -389,6 +411,14 @@ class ReviewQueueItem:
     created_by_key_id: uuid.UUID | None
     created_by_key_name: str | None = None
     similar_active_facts: list[SimilarActiveMemoryView] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReviewQueuePage:
+    """Paginated slice of quarantined items for the console review queue."""
+
+    items: list[ReviewQueueItem]
+    next_cursor: str | None = None
 
 
 def list_console_keys(db: Session, *, user_id: uuid.UUID) -> list[ConsoleKeyView]:
@@ -476,19 +506,37 @@ def revoke_console_key(
     return key_row
 
 
-def list_review_queue(db: Session, *, user_id: uuid.UUID) -> list[ReviewQueueItem]:
-    """List quarantined memories for a user with their quarantine reason from events (T11)."""
-    rows = list(
-        db.execute(
-            select(Memory)
-            .where(Memory.user_id == user_id, Memory.status == "quarantined")
-            .order_by(Memory.created_at.desc(), Memory.id.desc())
+def list_review_queue(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    limit: int = REVIEW_QUEUE_PAGE_SIZE,
+    cursor: str | None = None,
+) -> ReviewQueuePage:
+    """List one page of quarantined memories and compute read-only candidates for visible rows (T11)."""
+    if isinstance(limit, bool) or limit < 1 or limit > MAX_LIST_LIMIT:
+        raise InvalidRequestError(f"limit must be between 1 and {MAX_LIST_LIMIT}.")
+
+    stmt = select(Memory).where(Memory.user_id == user_id, Memory.status == "quarantined")
+    if cursor is not None:
+        cursor_ts, cursor_id = decode_memory_cursor(cursor)
+        stmt = stmt.where(
+            or_(
+                Memory.created_at < cursor_ts,
+                (Memory.created_at == cursor_ts) & (Memory.id < cursor_id),
+            )
         )
+
+    fetched = list(
+        db.execute(stmt.order_by(Memory.created_at.desc(), Memory.id.desc()).limit(limit + 1))
         .scalars()
         .all()
     )
+    has_more = len(fetched) > limit
+    rows = fetched[:limit]
     if not rows:
-        return []
+        return ReviewQueuePage(items=[], next_cursor=None)
+    next_cursor = encode_memory_cursor(rows[-1].created_at, rows[-1].id) if has_more else None
 
     memory_ids = [row.id for row in rows]
     events = list(
@@ -561,7 +609,7 @@ def list_review_queue(db: Session, *, user_id: uuid.UUID) -> list[ReviewQueueIte
                 similar_active_facts=similar_views,
             )
         )
-    return items
+    return ReviewQueuePage(items=items, next_cursor=next_cursor)
 
 
 def approve_memory(

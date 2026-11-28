@@ -376,28 +376,28 @@ def test_console_csrf_required_on_all_posts_and_t7_blocks_api_keys(
         assert refreshed.status == "quarantined"
 
 
-def test_console_keys_create_once_default_medium_revoke_and_bulk_reject(
+def test_console_keys_create_once_default_low_revoke_and_bulk_reject(
     console_client: TestClient,
     db_engine: Engine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Create shows key once (default medium), tracks quarantined count, revokes, and bulk-rejects."""
+    """Create defaults assistant key to low, warns on trusted mode, shows key once, and revokes."""
     _login_via_mock_google(
         console_client, monkeypatch, sub="sub-keys", email="keys@example.com", name="Keys"
     )
     keys_get = console_client.get("/keys")
     assert keys_get.status_code == 200
-    assert '<option value="medium" selected>' in keys_get.text
-    assert "keeps instruction-like facts quarantined" in keys_get.text
+    assert '<option value="low" selected>' in keys_get.text
+    assert "trusted mode" in keys_get.text
+    assert "web page" in keys_get.text
     csrf = _extract_csrf(keys_get.text)
 
-    # Create key using form defaults (kind=assistant, max_trust=medium).
+    # Create key omitting max_trust so server form default ("low") applies for assistant keys.
     created = console_client.post(
         "/keys",
         data={
             "name": "Cursor Work",
             "kind": "assistant",
-            "max_trust": "medium",
             "csrf_token": csrf,
         },
     )
@@ -420,7 +420,7 @@ def test_console_keys_create_once_default_medium_revoke_and_bulk_reject(
         key_row = db.execute(
             select(ApiKey).where(ApiKey.key_hash == hash_api_key(raw_key))
         ).scalar_one()
-        assert key_row.max_trust == "medium"
+        assert key_row.max_trust == "low"
         assert key_row.kind == "assistant"
         key_id = key_row.id
 
@@ -762,39 +762,28 @@ def test_concurrent_approve_populate_existing_and_memories_urlencode(
     assert page.status_code == 200
     assert "container_tag=box%3Aone" in page.text
 
-    # Add one candidate active memory so judge runs while approve thread 1 holds lock,
-    # and preload target into both worker sessions before acquiring lock to test populate_existing.
-    with session_factory() as db:
-        db.add(
-            Memory(
-                user_id=user_id,
-                container_tag="box:one",
-                fact="Quarantined concurrent existing candidate.",
-                kind="stable",
-                embedding=vec,
-                source="user_message",
-                declared_trust="high",
-                effective_trust="high",
-                is_instruction=False,
-                status="active",
-            )
-        )
-        db.commit()
+    # Force both worker sessions to complete _load_user_memory (populating ORM identity map with
+    # stale status='quarantined') BEFORE either acquires the container advisory lock or commits.
+    from app.memory.pipeline import acquire_container_lock
 
-    barrier = threading.Barrier(2)
+    pre_lock_barrier = threading.Barrier(2)
+
+    def synchronized_lock(db_arg: Any, uid_arg: Any, tag_arg: str) -> None:
+        pre_lock_barrier.wait(timeout=5.0)
+        acquire_container_lock(db_arg, uid_arg, tag_arg)
+
+    monkeypatch.setattr("app.memory.service.acquire_container_lock", synchronized_lock)
+
     outcomes: list[str] = []
     errors: list[InvalidRequestError] = []
 
     class _FakeJudge(FakeProvider):
         def judge(self, new_fact: str, existing_fact: str) -> JudgeVerdict:
-            time.sleep(0.05)
             return super().judge(new_fact, existing_fact)
 
     def approve_worker() -> None:
         try:
             with session_factory() as worker_db:
-                # Preload stale entity before barrier so _load_user_memory populates identity map first.
-                barrier.wait(timeout=5.0)
                 res = approve_memory(
                     worker_db,
                     provider=_FakeJudge(),
@@ -825,3 +814,58 @@ def test_concurrent_approve_populate_existing_and_memories_urlencode(
             ).scalars()
         )
         assert len(approved_events) == 1
+
+
+def test_review_queue_pagination_50_per_page_and_visible_only_candidates(
+    console_client: TestClient,
+    db_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review queue paginates at 50 items and computes similar candidates only for visible rows."""
+    from app.memory.pipeline import find_supersession_candidates
+
+    _login_via_mock_google(
+        console_client, monkeypatch, sub="sub-revpage", email="revpage@example.com", name="RevPage"
+    )
+    session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    vec = [0.0] * EXPECTED_EMBED_DIM
+    vec[0] = 1.0
+    with session_factory() as db:
+        user = db.execute(select(User).where(User.google_sub == "sub-revpage")).scalar_one()
+        for idx in range(52):
+            db.add(
+                Memory(
+                    user_id=user.id,
+                    container_tag="revbox",
+                    fact=f"Quarantined review item {idx:02d}",
+                    kind="stable",
+                    embedding=vec,
+                    source="web_page",
+                    declared_trust="low",
+                    effective_trust="low",
+                    is_instruction=False,
+                    status="quarantined",
+                )
+            )
+        db.commit()
+
+    call_count = 0
+
+    def counting_find(*args: Any, **kwargs: Any) -> Any:
+        nonlocal call_count
+        call_count += 1
+        return find_supersession_candidates(*args, **kwargs)
+
+    monkeypatch.setattr("app.memory.service.find_supersession_candidates", counting_find)
+
+    page1 = console_client.get("/review")
+    assert page1.status_code == 200
+    assert call_count == 50
+    cursor_match = re.search(r'href="(/review\?cursor=[^"]+)"', page1.text)
+    assert cursor_match is not None
+
+    call_count = 0
+    page2 = console_client.get(cursor_match.group(1))
+    assert page2.status_code == 200
+    assert call_count == 2
+    assert 'href="/review?cursor=' not in page2.text

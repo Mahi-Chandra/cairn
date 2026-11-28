@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     EXTRACT_MODEL: str = "llama3.2"
     KEY_PREFIX: str = "ck"
     PRODUCT_NAME: str = "Cairn"
-    S1_SIMILARITY_THRESHOLD: float = Field(default=0.80, ge=0.0, le=1.0)
+    S1_SIMILARITY_THRESHOLD: float = Field(default=0.70, ge=0.0, le=1.0)
     MCP_ALLOWED_HOSTS: list[str] = []
     MCP_ALLOWED_ORIGINS: list[str] = []
     MAX_REQUEST_BODY_BYTES: int = Field(default=256 * 1024, ge=1)
