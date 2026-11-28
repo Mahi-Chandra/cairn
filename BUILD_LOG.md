@@ -29,3 +29,10 @@ Chronological record of build steps, verifications, and outcomes for Cairn.
 - **Sub-agents:** 3A (Policy), 3B (Keys and Errors), 3C (Tests)
 - **Built:** Pre-Step 3 fixes (`from None` error sanitization, 404 pull hint, Unicode `FakeProvider` tokenizer, cached singleton provider closed at app shutdown, `scripts/ollama_smoke.py`), trust policy module (`app/memory/policy.py` with T1/T2/T3/T8 and NFKC/zero-width/bullet/quote normalization shared with `FakeProvider`), error envelope handlers (`app/errors.py`), API key generation/hashing/bearer auth (`app/auth/keys.py`), FastAPI dependencies (`app/deps.py`), and comprehensive policy/auth tests (`tests/test_policy.py`, `tests/test_keys.py`).
 - **Verified:** `ruff check`, `ruff format --check`, `mypy app migrations tests scripts`, and `pytest -q` (`160 passed`).
+
+## Step 4 — Write Path
+- **Date:** 2026-11-28
+- **Branch:** `app-build`
+- **Sub-agents:** 4A (Schemas), 4B (Pipeline and Service), 4C (Tests)
+- **Built:** Pre-Step 4 fixes (`hide_parameters=True` on all engines, catch-all 500 `internal_error` handler + `uvicorn.error` log filter, expanded `normalize_policy_text` for leading symbols/numbering and punctuation runs, `disable_existing_loggers=False` in Alembic `env.py`), write-path Pydantic schemas (`app/memory/schemas.py`), ingestion/chunking/advisory-lock/S1–S3 supersession pipeline (`app/memory/pipeline.py`), memory service (`app/memory/service.py`), and write-path/concurrency/trust tests (`tests/test_write_path.py`).
+- **Verified:** `ruff check`, `ruff format --check`, `mypy app migrations tests scripts`, and `pytest -q` (`188 passed` against real Compose PostgreSQL + pgvector).
