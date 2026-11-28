@@ -11,6 +11,7 @@ from authlib.integrations.starlette_client import OAuthError  # type: ignore[imp
 from fastapi import APIRouter, Depends, Form, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
+from joserfc.errors import JoseError
 from sqlalchemy.orm import Session
 
 from app.auth.google import (
@@ -172,7 +173,7 @@ async def google_oauth_callback(request: Request) -> Response:
         )
     try:
         token: dict[str, Any] = await client.authorize_access_token(request)
-    except OAuthError as exc:
+    except (OAuthError, JoseError) as exc:
         logger.warning("Google OAuth callback rejected (%s)", type(exc).__name__)
         return _render_console(
             request,
