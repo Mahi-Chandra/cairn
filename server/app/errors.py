@@ -1,0 +1,156 @@
+"""Domain exceptions and FastAPI JSON error-envelope handlers."""
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.providers.base import ExtractionFailedError, LLMUnavailableError, ProviderError
+
+_HTTP_ERROR_CODES: dict[int, str] = {
+    400: "invalid_request",
+    401: "unauthorized",
+    403: "forbidden_by_trust",
+    404: "not_found",
+    413: "too_large",
+}
+
+
+class CairnError(Exception):
+    """Base domain exception mapped to the standard JSON error envelope."""
+
+    status_code: int = 500
+    code: str = "internal_error"
+    message: str
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        code: str | None = None,
+    ) -> None:
+        if status_code is not None:
+            self.status_code = status_code
+        if code is not None:
+            self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+class InvalidRequestError(CairnError):
+    """Raised when caller input violates request or schema rules."""
+
+    status_code: int = 400
+    code: str = "invalid_request"
+
+    def __init__(self, message: str = "Invalid request.") -> None:
+        super().__init__(message)
+
+
+class UnauthorizedError(CairnError):
+    """Raised when authentication credentials are missing, malformed, or invalid."""
+
+    status_code: int = 401
+    code: str = "unauthorized"
+
+    def __init__(self, message: str = "Unauthorized.") -> None:
+        super().__init__(message)
+
+
+class ForbiddenByTrustError(CairnError):
+    """Raised when an operation is disallowed by the caller's trust ceiling."""
+
+    status_code: int = 403
+    code: str = "forbidden_by_trust"
+
+    def __init__(self, message: str = "Forbidden by trust policy.") -> None:
+        super().__init__(message)
+
+
+class NotFoundError(CairnError):
+    """Raised when a requested resource does not exist for the authenticated user."""
+
+    status_code: int = 404
+    code: str = "not_found"
+
+    def __init__(self, message: str = "Not found.") -> None:
+        super().__init__(message)
+
+
+class TooLargeError(CairnError):
+    """Raised when a request payload exceeds allowed size limits."""
+
+    status_code: int = 413
+    code: str = "too_large"
+
+    def __init__(self, message: str = "Payload too large.") -> None:
+        super().__init__(message)
+
+
+def error_response(status_code: int, code: str, message: str) -> JSONResponse:
+    """Build a JSONResponse matching the standard Cairn error envelope."""
+    return JSONResponse(
+        status_code=status_code,
+        content={"error": {"code": code, "message": message}},
+    )
+
+
+def _format_validation_error(exc: RequestValidationError) -> str:
+    """Summarize validation errors using field locations and messages without raw input."""
+    parts: list[str] = []
+    for err in exc.errors():
+        if not isinstance(err, dict):
+            continue
+        raw_loc = err.get("loc", ())
+        if isinstance(raw_loc, list | tuple):
+            loc = ".".join(str(item) for item in raw_loc)
+        else:
+            loc = str(raw_loc)
+        msg = str(err.get("msg", "Invalid value"))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+        if len(parts) >= 5:
+            break
+    return "; ".join(parts) if parts else "Invalid request."
+
+
+def _handle_cairn_error(_request: Request, exc: Exception) -> JSONResponse:
+    """Handle CairnError subclasses with their configured status code and error code."""
+    if not isinstance(exc, CairnError):
+        return error_response(500, "internal_error", "Internal server error.")
+    return error_response(exc.status_code, exc.code, exc.message)
+
+
+def _handle_provider_error(_request: Request, exc: Exception) -> JSONResponse:
+    """Map LLM provider failures to 502/503 JSON error responses without leaking internals."""
+    if isinstance(exc, LLMUnavailableError):
+        return error_response(503, exc.code, exc.message)
+    if isinstance(exc, ExtractionFailedError):
+        return error_response(502, exc.code, exc.message)
+    if isinstance(exc, ProviderError):
+        return error_response(502, exc.code, exc.message)
+    return error_response(502, "provider_error", "Provider error.")
+
+
+def _handle_validation_error(_request: Request, exc: Exception) -> JSONResponse:
+    """Map FastAPI request validation errors to HTTP 400 invalid_request responses."""
+    if not isinstance(exc, RequestValidationError):
+        return error_response(400, "invalid_request", "Invalid request.")
+    return error_response(400, "invalid_request", _format_validation_error(exc))
+
+
+def _handle_http_exception(_request: Request, exc: Exception) -> JSONResponse:
+    """Map Starlette HTTPException instances to the standard JSON error envelope."""
+    if not isinstance(exc, StarletteHTTPException):
+        return error_response(500, "http_error", "HTTP error.")
+    code = _HTTP_ERROR_CODES.get(exc.status_code, "http_error")
+    message = exc.detail if isinstance(exc.detail, str) and exc.detail else "Request failed."
+    return error_response(exc.status_code, code, message)
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    """Register Cairn domain, provider, validation, and HTTP exception handlers on app."""
+    app.add_exception_handler(CairnError, _handle_cairn_error)
+    app.add_exception_handler(ProviderError, _handle_provider_error)
+    app.add_exception_handler(RequestValidationError, _handle_validation_error)
+    app.add_exception_handler(StarletteHTTPException, _handle_http_exception)
