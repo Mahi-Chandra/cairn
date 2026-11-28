@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     GOOGLE_CLIENT_SECRET: str | None = None
     LLM_PROVIDER: Literal["ollama", "fake"] = "ollama"
     OLLAMA_BASE_URL: str = "http://localhost:11434"
+    LLM_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0)
     EMBED_MODEL: str = "nomic-embed-text"
     EMBED_DIM: int = EXPECTED_EMBED_DIM
     EXTRACT_MODEL: str = "llama3.2"

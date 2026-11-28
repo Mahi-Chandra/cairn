@@ -3,7 +3,7 @@
 import base64
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
@@ -14,6 +14,7 @@ from app.auth.keys import Principal, create_api_key
 from app.errors import ForbiddenByTrustError, InvalidRequestError, NotFoundError
 from app.memory.pipeline import (
     acquire_container_lock,
+    find_supersession_candidates,
     ingest_memories,
     resolve_and_store_active_fact,
 )
@@ -363,6 +364,16 @@ class ConsoleKeyView:
 
 
 @dataclass(frozen=True)
+class SimilarActiveMemoryView:
+    """Read-only active memory shown on review queue as potential supersession target."""
+
+    id: uuid.UUID
+    fact: str
+    source: SourceType
+    trust: TrustLevel
+
+
+@dataclass(frozen=True)
 class ReviewQueueItem:
     """Quarantined memory item rendered in the console review queue."""
 
@@ -376,6 +387,8 @@ class ReviewQueueItem:
     created_at: datetime
     reason: str
     created_by_key_id: uuid.UUID | None
+    created_by_key_name: str | None = None
+    similar_active_facts: list[SimilarActiveMemoryView] = field(default_factory=list)
 
 
 def list_console_keys(db: Session, *, user_id: uuid.UUID) -> list[ConsoleKeyView]:
@@ -499,21 +512,56 @@ def list_review_queue(db: Session, *, user_id: uuid.UUID) -> list[ReviewQueueIte
                 str(raw_reason) if isinstance(raw_reason, str) and raw_reason else "quarantined"
             )
 
-    return [
-        ReviewQueueItem(
-            id=row.id,
-            fact=row.fact,
+    key_ids = [row.created_by_key_id for row in rows if row.created_by_key_id is not None]
+    key_name_by_id: dict[uuid.UUID, str] = {}
+    if key_ids:
+        key_rows = db.execute(
+            select(ApiKey.id, ApiKey.name).where(
+                ApiKey.user_id == user_id,
+                ApiKey.id.in_(key_ids),
+            )
+        ).all()
+        key_name_by_id = {kid: kname for kid, kname in key_rows}
+
+    items: list[ReviewQueueItem] = []
+    for row in rows:
+        candidates = find_supersession_candidates(
+            db,
+            user_id=user_id,
             container_tag=row.container_tag,
-            kind=cast(FactKind, row.kind),
-            source=cast(SourceType, row.source),
-            trust=cast(TrustLevel, row.effective_trust),
-            is_instruction=row.is_instruction,
-            created_at=row.created_at,
-            reason=reason_by_id.get(row.id, "quarantined"),
-            created_by_key_id=row.created_by_key_id,
+            embedding=[float(val) for val in row.embedding],
+            exclude_memory_id=row.id,
         )
-        for row in rows
-    ]
+        similar_views = [
+            SimilarActiveMemoryView(
+                id=cand.id,
+                fact=cand.fact,
+                source=cast(SourceType, cand.source),
+                trust=cast(TrustLevel, cand.effective_trust),
+            )
+            for cand in candidates
+        ]
+        items.append(
+            ReviewQueueItem(
+                id=row.id,
+                fact=row.fact,
+                container_tag=row.container_tag,
+                kind=cast(FactKind, row.kind),
+                source=cast(SourceType, row.source),
+                trust=cast(TrustLevel, row.effective_trust),
+                is_instruction=row.is_instruction,
+                created_at=row.created_at,
+                reason=reason_by_id.get(row.id, "quarantined"),
+                created_by_key_id=row.created_by_key_id,
+                created_by_key_name=(
+                    key_name_by_id.get(row.created_by_key_id)
+                    if row.created_by_key_id is not None
+                    else None
+                ),
+                similar_active_facts=similar_views,
+            )
+        )
+    return items
 
 
 def approve_memory(
@@ -535,6 +583,7 @@ def approve_memory(
             select(Memory)
             .where(Memory.id == memory_id, Memory.user_id == user_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if mem is None:
             raise NotFoundError("Memory not found.")
@@ -630,3 +679,80 @@ def reject_all_quarantined_for_key(
         )
     db.commit()
     return len(rows)
+
+
+def restore_superseded_memory(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+) -> None:
+    """Restore a superseded memory to active for a console user, superseding its active replacer."""
+    initial_mem = _load_user_memory(db, user_id=user_id, memory_id=memory_id)
+    container_tag = initial_mem.container_tag
+    try:
+        db.execute(text("SET LOCAL lock_timeout = '5s'"))
+        db.execute(text("SET LOCAL idle_in_transaction_session_timeout = '60s'"))
+        acquire_container_lock(db, user_id, container_tag)
+
+        mem = db.execute(
+            select(Memory)
+            .where(Memory.id == memory_id, Memory.user_id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if mem is None:
+            raise NotFoundError("Memory not found.")
+        if mem.status != "superseded":
+            raise InvalidRequestError("Only superseded memories can be restored.")
+
+        now = datetime.now(UTC)
+        old_superseded_by = mem.superseded_by
+        if old_superseded_by is not None and old_superseded_by != mem.id:
+            replacer = db.execute(
+                select(Memory)
+                .where(Memory.id == old_superseded_by, Memory.user_id == user_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if replacer is not None and replacer.status == "active":
+                replacer.status = "superseded"
+                replacer.superseded_by = mem.id
+                replacer.updated_at = now
+                db.add(
+                    MemoryEvent(
+                        user_id=user_id,
+                        memory_id=replacer.id,
+                        event="superseded",
+                        actor=f"user:{user_id}",
+                        detail={
+                            "superseded_by": str(mem.id),
+                            "reason": "restored_prior_memory",
+                        },
+                    )
+                )
+
+        mem.status = "active"
+        mem.superseded_by = None
+        mem.approved_at = now
+        mem.approved_by_user = True
+        mem.updated_at = now
+        db.add(
+            MemoryEvent(
+                user_id=user_id,
+                memory_id=mem.id,
+                event="approved",
+                actor=f"user:{user_id}",
+                detail={
+                    "action": "restored",
+                    "previous_status": "superseded",
+                    "previous_superseded_by": (
+                        str(old_superseded_by) if old_superseded_by is not None else None
+                    ),
+                },
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise

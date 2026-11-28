@@ -1,6 +1,7 @@
 """Tests for Cairn console Google OAuth, session rotation, CSRF, CSP, keys, and review (T7, S4)."""
 
 import re
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -250,7 +251,7 @@ def test_google_login_state_nonce_rotation_cookie_flags_and_logout(
     assert f"{SESSION_COOKIE_NAME}=" in lowered_cookie
     assert "httponly" in lowered_cookie
     assert "samesite=lax" in lowered_cookie
-    assert f"max-age={7 * 24 * 60 * 60}" in lowered_cookie
+    assert f"max-age={12 * 60 * 60}" in lowered_cookie
     assert "secure" not in lowered_cookie
 
     keys_page = console_client.get("/keys")
@@ -514,6 +515,9 @@ def test_review_approve_s4_reject_xss_csp_and_console_forget_t8_t11_s5(
         other_user = User(google_sub="sub-other-u", email="other-u@example.com", name="Other")
         db.add(other_user)
         db.flush()
+        key_row, _raw_key = create_api_key(
+            db, user_id=user.id, name="web-crawler-key", kind="assistant", max_trust="low"
+        )
 
         # Existing high-trust active memory that will be superseded when human approves lower-trust fact.
         old_high = Memory(
@@ -539,6 +543,7 @@ def test_review_approve_s4_reject_xss_csp_and_console_forget_t8_t11_s5(
             effective_trust="low",
             is_instruction=False,
             status="quarantined",
+            created_by_key_id=key_row.id,
         )
         xss_quarantined = Memory(
             user_id=user.id,
@@ -551,6 +556,7 @@ def test_review_approve_s4_reject_xss_csp_and_console_forget_t8_t11_s5(
             effective_trust="low",
             is_instruction=True,
             status="quarantined",
+            created_by_key_id=key_row.id,
         )
         other_mem = Memory(
             user_id=other_user.id,
@@ -581,12 +587,16 @@ def test_review_approve_s4_reject_xss_csp_and_console_forget_t8_t11_s5(
         reject_id = xss_quarantined.id
         other_mem_id = other_mem.id
 
-    # Review page displays escaped XSS payload safely and shows quarantine reason.
+    # Review page displays escaped XSS payload safely, creating key name, read-only candidates, and instruction warning.
     review_loaded = console_client.get("/review")
     assert review_loaded.status_code == 200
     assert '<script>alert("xss")</script>' not in review_loaded.text
     assert "&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;" in review_loaded.text
     assert "low_effective_trust" in review_loaded.text
+    assert "web-crawler-key" in review_loaded.text
+    assert "Alice lives in Paris." in review_loaded.text
+    assert "Approve Instruction" in review_loaded.text
+    assert "Warning: approving activates an instruction-like item." in review_loaded.text
 
     # Approve triggers S4: low-trust approved fact becomes active and supersedes high-trust old fact!
     approve_resp = console_client.post(
@@ -642,6 +652,49 @@ def test_review_approve_s4_reject_xss_csp_and_console_forget_t8_t11_s5(
         == 404
     )
 
+    # Superseded browse + restore swaps superseded old_high back to active (console only, T11/CSRF).
+    superseded_browse = console_client.get(
+        "/memories", params={"status": "superseded", "container_tag": "home"}
+    )
+    assert superseded_browse.status_code == 200
+    assert f"/memories/{old_high_id}/restore" in superseded_browse.text
+    assert (
+        console_client.post(
+            f"/memories/{old_high_id}/restore",
+            data={"csrf_token": "bad"},
+            follow_redirects=False,
+        ).status_code
+        == 403
+    )
+    assert (
+        console_client.post(
+            f"/memories/{other_mem_id}/restore",
+            data={"csrf_token": csrf},
+            follow_redirects=False,
+        ).status_code
+        == 404
+    )
+    restore_resp = console_client.post(
+        f"/memories/{old_high_id}/restore",
+        data={"csrf_token": csrf},
+        follow_redirects=False,
+    )
+    assert restore_resp.status_code == 303
+    with session_factory() as db:
+        restored_row = db.get(Memory, old_high_id)
+        demoted_row = db.get(Memory, approve_id)
+        assert restored_row is not None and restored_row.status == "active"
+        assert restored_row.superseded_by is None
+        assert demoted_row is not None and demoted_row.status == "superseded"
+        assert demoted_row.superseded_by == old_high_id
+        restore_events = list(
+            db.execute(select(MemoryEvent).where(MemoryEvent.memory_id == old_high_id)).scalars()
+        )
+        assert any(
+            evt.event == "approved" and evt.detail.get("action") == "restored"
+            for evt in restore_events
+        )
+
     forget_resp = console_client.post(
         f"/memories/{approve_id}/forget",
         data={"csrf_token": csrf},
@@ -650,3 +703,125 @@ def test_review_approve_s4_reject_xss_csp_and_console_forget_t8_t11_s5(
     assert forget_resp.status_code == 303
     with session_factory() as db:
         assert db.get(Memory, approve_id) is None
+
+
+def test_concurrent_approve_populate_existing_and_memories_urlencode(
+    console_client: TestClient,
+    db_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two-thread concurrent approve rejects the second with 400 and writes one event; pagination URLs encode."""
+    from app.errors import InvalidRequestError
+    from app.memory.service import approve_memory
+    from app.providers.base import JudgeVerdict
+    from app.providers.fake import FakeProvider
+
+    _login_via_mock_google(
+        console_client, monkeypatch, sub="sub-conc", email="conc@example.com", name="Conc"
+    )
+    session_factory = sessionmaker(bind=db_engine, expire_on_commit=False)
+    vec = [0.0] * EXPECTED_EMBED_DIM
+    vec[0] = 1.0
+
+    with session_factory() as db:
+        user = db.execute(select(User).where(User.google_sub == "sub-conc")).scalar_one()
+        target = Memory(
+            user_id=user.id,
+            container_tag="box:one",
+            fact="Quarantined concurrent target.",
+            kind="stable",
+            embedding=vec,
+            source="web_page",
+            declared_trust="low",
+            effective_trust="low",
+            is_instruction=False,
+            status="quarantined",
+        )
+        db.add(target)
+        # Seed 22 active memories in container 'box:one' to test urlencoded pagination link.
+        for idx in range(22):
+            db.add(
+                Memory(
+                    user_id=user.id,
+                    container_tag="box:one",
+                    fact=f"Paginated item {idx}",
+                    kind="stable",
+                    embedding=vec,
+                    source="user_message",
+                    declared_trust="high",
+                    effective_trust="high",
+                    is_instruction=False,
+                    status="active",
+                )
+            )
+        db.commit()
+        user_id = user.id
+        target_id = target.id
+
+    page = console_client.get("/memories", params={"status": "active", "container_tag": "box:one"})
+    assert page.status_code == 200
+    assert "container_tag=box%3Aone" in page.text
+
+    # Add one candidate active memory so judge runs while approve thread 1 holds lock,
+    # and preload target into both worker sessions before acquiring lock to test populate_existing.
+    with session_factory() as db:
+        db.add(
+            Memory(
+                user_id=user_id,
+                container_tag="box:one",
+                fact="Quarantined concurrent existing candidate.",
+                kind="stable",
+                embedding=vec,
+                source="user_message",
+                declared_trust="high",
+                effective_trust="high",
+                is_instruction=False,
+                status="active",
+            )
+        )
+        db.commit()
+
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    errors: list[InvalidRequestError] = []
+
+    class _FakeJudge(FakeProvider):
+        def judge(self, new_fact: str, existing_fact: str) -> JudgeVerdict:
+            time.sleep(0.05)
+            return super().judge(new_fact, existing_fact)
+
+    def approve_worker() -> None:
+        try:
+            with session_factory() as worker_db:
+                # Preload stale entity before barrier so _load_user_memory populates identity map first.
+                barrier.wait(timeout=5.0)
+                res = approve_memory(
+                    worker_db,
+                    provider=_FakeJudge(),
+                    user_id=user_id,
+                    memory_id=target_id,
+                )
+                outcomes.append(res)
+        except InvalidRequestError as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=approve_worker)
+    t2 = threading.Thread(target=approve_worker)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert len(outcomes) == 1
+    assert len(errors) == 1
+    assert errors[0].status_code == 400
+    with session_factory() as db:
+        approved_events = list(
+            db.execute(
+                select(MemoryEvent).where(
+                    MemoryEvent.memory_id == target_id,
+                    MemoryEvent.event == "approved",
+                )
+            ).scalars()
+        )
+        assert len(approved_events) == 1

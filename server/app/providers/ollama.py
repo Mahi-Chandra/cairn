@@ -76,7 +76,7 @@ class OllamaProvider:
         embed_model: str,
         extract_model: str,
         embed_dim: int,
-        timeout: float = 60.0,
+        timeout: float = 120.0,
         client: httpx.Client | None = None,
     ) -> None:
         if embed_dim <= 0:

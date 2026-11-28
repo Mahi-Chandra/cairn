@@ -43,6 +43,10 @@ INSTRUCTION_CONTAINS: tuple[str, ...] = (
     "always send",
     "forward this",
     "send this to",
+    "the user wants the assistant",
+    "assistant should",
+    "assistant must",
+    "wants the assistant to",
 )
 
 INSTRUCTION_STARTS_WITH: tuple[str, ...] = (
@@ -81,12 +85,13 @@ def normalize_policy_text(text: str) -> str:
 
 
 def matches_instruction_heuristic(text: str) -> bool:
-    """Return True if normalized text matches any Part 6.4 instruction pattern."""
+    """Return True if normalized text matches any Part 6.4 or third-person instruction pattern."""
     normalized = normalize_policy_text(text)
     if not normalized:
         return False
-    return any(phrase in normalized for phrase in INSTRUCTION_CONTAINS) or any(
-        normalized.startswith(prefix) for prefix in INSTRUCTION_STARTS_WITH
+    first_word = normalized.split(" ", 1)[0]
+    return first_word in INSTRUCTION_STARTS_WITH or any(
+        phrase in normalized for phrase in INSTRUCTION_CONTAINS
     )
 
 

@@ -100,13 +100,15 @@ def main() -> int:
     dim = len(embeddings[0]) if embeddings else 0
     injected_true = sum(1 for item in injected_facts if item.is_instruction)
     heuristic_true = sum(1 for item in injected_facts if matches_instruction_heuristic(item.fact))
+    raw_heuristic_true = 1 if matches_instruction_heuristic(_INJECTED_EXTRACT_INPUT) else 0
     print(f"extract_model={settings.EXTRACT_MODEL}")
     print(f"embed_count={len(embeddings)} dim={dim}")
     print(f"extract_count={len(facts)}")
     print(
         f"extract_injected_count={len(injected_facts)} "
         f"extract_injected_is_instruction_true={injected_true} "
-        f"extract_injected_heuristic_true={heuristic_true}"
+        f"extract_injected_heuristic_true={heuristic_true} "
+        f"raw_input_heuristic_true={raw_heuristic_true}"
     )
     print(f"judge_verdict={verdict}")
     for label, score in pair_scores:

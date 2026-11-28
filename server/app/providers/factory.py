@@ -19,6 +19,7 @@ def get_provider(settings: Settings | None = None) -> LLMProvider:
             embed_model=resolved.EMBED_MODEL,
             extract_model=resolved.EXTRACT_MODEL,
             embed_dim=resolved.EMBED_DIM,
+            timeout=resolved.LLM_TIMEOUT_SECONDS,
         )
     raise ValueError(f"Unsupported LLM_PROVIDER: {resolved.LLM_PROVIDER}")
 

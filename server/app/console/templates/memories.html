@@ -41,6 +41,12 @@
         </td>
         <td>{{ mem.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</td>
         <td>
+          {% if mem.status == "superseded" %}
+          <form class="inline-form" method="post" action="/memories/{{ mem.id }}/restore">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="primary">Restore</button>
+          </form>
+          {% endif %}
           <form class="inline-form" method="post" action="/memories/{{ mem.id }}/forget">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
             <button type="submit" class="danger">Forget</button>
@@ -50,9 +56,9 @@
       {% endfor %}
     </tbody>
   </table>
-  {% if next_cursor %}
+  {% if next_page_url %}
   <p>
-    <a href="/memories?status={{ selected_status }}&amp;container_tag={{ selected_container }}&amp;cursor={{ next_cursor }}">Next page &rarr;</a>
+    <a href="{{ next_page_url }}">Next page &rarr;</a>
   </p>
   {% endif %}
   {% else %}

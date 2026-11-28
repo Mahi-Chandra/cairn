@@ -6,7 +6,7 @@ import uuid
 from fastapi import HTTPException, Request
 
 SESSION_COOKIE_NAME = "cairn_session"
-SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+SESSION_MAX_AGE_SECONDS = 12 * 60 * 60
 SESSION_USER_ID_KEY = "user_id"
 SESSION_CSRF_KEY = "csrf_token"
 

@@ -4,6 +4,7 @@ import logging
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import anyio
 import jinja2
@@ -413,6 +414,15 @@ def browse_memories_page(
         status=status,
         cursor=cursor,
     )
+    next_page_url: str | None = None
+    if result.next_cursor is not None:
+        query_params: dict[str, str] = {
+            "status": status,
+            "cursor": result.next_cursor,
+        }
+        if cleaned_container:
+            query_params["container_tag"] = cleaned_container
+        next_page_url = f"/memories?{urlencode(query_params)}"
     return _render_console(
         request,
         "memories.html",
@@ -421,11 +431,28 @@ def browse_memories_page(
         context={
             "memories": result.memories,
             "next_cursor": result.next_cursor,
+            "next_page_url": next_page_url,
             "selected_status": status,
             "selected_container": cleaned_container,
             "statuses": MEMORY_STATUSES,
         },
     )
+
+
+@router.post("/memories/{memory_id}/restore", response_model=None)
+def restore_memory_console_route(
+    memory_id: uuid.UUID,
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Restore a user-owned superseded memory behind session + CSRF auth (console only)."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.restore_superseded_memory(db, user_id=user.id, memory_id=memory_id)
+    return RedirectResponse(url="/memories?status=active", status_code=303)
 
 
 @router.post("/memories/{memory_id}/forget", response_model=None)

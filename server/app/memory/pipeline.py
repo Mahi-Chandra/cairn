@@ -20,6 +20,7 @@ from app.memory.policy import (
     compute_effective_trust,
     decide_initial_status,
     is_instruction_like,
+    matches_instruction_heuristic,
 )
 from app.memory.schemas import (
     CONTAINER_TAG_RE,
@@ -194,6 +195,7 @@ def resolve_and_store_active_fact(
     respect_trust_comparison: bool = True,
     exclude_memory_id: uuid.UUID | None = None,
     existing_memory: Memory | None = None,
+    tainted_by_chunk: bool = False,
     judge_budget: list[int] | None = None,
     stats: dict[str, int] | None = None,
 ) -> tuple[Memory | None, Literal["active", "quarantined", "duplicate", "quarantine_dropped"]]:
@@ -222,25 +224,25 @@ def resolve_and_store_active_fact(
         if verdict == "contradicts":
             contradicting_candidates.append(candidate)
 
-    if skipped_judging and stats is not None:
-        stats["judge_skipped"] = stats.get("judge_skipped", 0) + 1
-
     now = datetime.now(UTC)
 
     # S2 & T6: Duplicate takes precedence; corroborate closest active match without raising trust.
     if duplicate_candidate is not None:
         duplicate_candidate.corroboration_count += 1
         duplicate_candidate.updated_at = now
+        corrob_detail: dict[str, object] = {
+            "source": source,
+            "effective_trust": effective_trust,
+        }
+        if tainted_by_chunk:
+            corrob_detail["tainted_by_chunk"] = True
         db.add(
             MemoryEvent(
                 user_id=user_id,
                 memory_id=duplicate_candidate.id,
                 event="corroborated",
                 actor=actor,
-                detail={
-                    "source": source,
-                    "effective_trust": effective_trust,
-                },
+                detail=corrob_detail,
             )
         )
         if existing_memory is not None:
@@ -264,12 +266,71 @@ def resolve_and_store_active_fact(
         db.flush()
         return None, "duplicate"
 
+    # Fail closed if S1 candidates existed but judge budget ran out before full judgement.
+    if skipped_judging:
+        if stats is not None:
+            stats["judge_skipped"] = stats.get("judge_skipped", 0) + 1
+        if existing_memory is not None:
+            return existing_memory, "quarantined"
+        if not _has_quarantine_quota(
+            db,
+            user_id=user_id,
+            created_by_key_id=created_by_key_id,
+        ):
+            return None, "quarantine_dropped"
+        skipped_mem = Memory(
+            user_id=user_id,
+            container_tag=container_tag,
+            fact=fact,
+            kind=kind,
+            embedding=embedding,
+            source=source,
+            declared_trust=declared_trust,
+            effective_trust=effective_trust,
+            is_instruction=is_instruction,
+            status="quarantined",
+            raw_input_id=raw_input_id,
+            created_by_key_id=created_by_key_id,
+        )
+        db.add(skipped_mem)
+        db.flush()
+        skipped_detail: dict[str, object] = {
+            "reason": "judge_skipped",
+            "source": source,
+            "declared_trust": declared_trust,
+            "effective_trust": effective_trust,
+            "is_instruction": is_instruction,
+        }
+        if tainted_by_chunk:
+            skipped_detail["tainted_by_chunk"] = True
+        db.add(
+            MemoryEvent(
+                user_id=user_id,
+                memory_id=skipped_mem.id,
+                event="quarantined",
+                actor=actor,
+                detail=skipped_detail,
+            )
+        )
+        db.flush()
+        return skipped_mem, "quarantined"
+
     # S3: Contradictions either quarantine lower-trust new fact or supersede all contradictions.
     if contradicting_candidates:
         has_higher_trust_existing = any(
             TRUST_ORDER[cast(TrustLevel, cand.effective_trust)] > TRUST_ORDER[effective_trust]
             for cand in contradicting_candidates
         )
+        conflict_detail: dict[str, object] = {
+            "reason": "lower_trust_contradiction",
+            "source": source,
+            "declared_trust": declared_trust,
+            "effective_trust": effective_trust,
+            "is_instruction": is_instruction,
+            "conflicting_memory_ids": [str(cand.id) for cand in contradicting_candidates],
+        }
+        if tainted_by_chunk:
+            conflict_detail["tainted_by_chunk"] = True
         if respect_trust_comparison and has_higher_trust_existing:
             if not _has_quarantine_quota(
                 db,
@@ -299,16 +360,7 @@ def resolve_and_store_active_fact(
                     memory_id=quarantined_mem.id,
                     event="quarantined",
                     actor=actor,
-                    detail={
-                        "reason": "lower_trust_contradiction",
-                        "source": source,
-                        "declared_trust": declared_trust,
-                        "effective_trust": effective_trust,
-                        "is_instruction": is_instruction,
-                        "conflicting_memory_ids": [
-                            str(cand.id) for cand in contradicting_candidates
-                        ],
-                    },
+                    detail=conflict_detail,
                 )
             )
             db.flush()
@@ -352,19 +404,22 @@ def resolve_and_store_active_fact(
                 )
             )
 
+        created_conflict_detail: dict[str, object] = {
+            "source": source,
+            "declared_trust": declared_trust,
+            "effective_trust": effective_trust,
+            "is_instruction": is_instruction,
+            "superseded_count": len(contradicting_candidates),
+        }
+        if tainted_by_chunk:
+            created_conflict_detail["tainted_by_chunk"] = True
         db.add(
             MemoryEvent(
                 user_id=user_id,
                 memory_id=active_mem.id,
                 event="approved" if existing_memory is not None else "created",
                 actor=actor,
-                detail={
-                    "source": source,
-                    "declared_trust": declared_trust,
-                    "effective_trust": effective_trust,
-                    "is_instruction": is_instruction,
-                    "superseded_count": len(contradicting_candidates),
-                },
+                detail=created_conflict_detail,
             )
         )
         db.flush()
@@ -394,19 +449,22 @@ def resolve_and_store_active_fact(
         )
         db.add(new_mem)
         db.flush()
+    created_detail: dict[str, object] = {
+        "source": source,
+        "declared_trust": declared_trust,
+        "effective_trust": effective_trust,
+        "is_instruction": is_instruction,
+        "superseded_count": 0,
+    }
+    if tainted_by_chunk:
+        created_detail["tainted_by_chunk"] = True
     db.add(
         MemoryEvent(
             user_id=user_id,
             memory_id=new_mem.id,
             event="approved" if existing_memory is not None else "created",
             actor=actor,
-            detail={
-                "source": source,
-                "declared_trust": declared_trust,
-                "effective_trust": effective_trust,
-                "is_instruction": is_instruction,
-                "superseded_count": 0,
-            },
+            detail=created_detail,
         )
     )
     db.flush()
@@ -455,7 +513,7 @@ def ingest_memories(
     db.commit()
 
     chunks = chunk_content(content, max_chunk_chars=MAX_CHUNK_CHARS)
-    kept_facts: list[ExtractedFact] = []
+    kept_facts: list[tuple[ExtractedFact, bool]] = []
     dropped = 0
     truncated = False
 
@@ -463,6 +521,7 @@ def ingest_memories(
         if len(kept_facts) >= MAX_FACTS_PER_ADD:
             truncated = True
             break
+        chunk_tainted = matches_instruction_heuristic(chunk)
         extracted = provider.extract(chunk)
         for item in extracted:
             if len(kept_facts) >= MAX_FACTS_PER_ADD:
@@ -473,10 +532,13 @@ def ingest_memories(
                 dropped += 1
                 continue
             kept_facts.append(
-                ExtractedFact(
-                    fact=fact_text,
-                    kind=item.kind,
-                    is_instruction=item.is_instruction,
+                (
+                    ExtractedFact(
+                        fact=fact_text,
+                        kind=item.kind,
+                        is_instruction=item.is_instruction or chunk_tainted,
+                    ),
+                    chunk_tainted,
                 )
             )
         if truncated:
@@ -494,7 +556,7 @@ def ingest_memories(
         )
 
     embeddings = provider.embed(
-        [item.fact for item in kept_facts],
+        [item.fact for item, _tainted in kept_facts],
         task="search_document",
     )
     if len(embeddings) != len(kept_facts):
@@ -510,9 +572,9 @@ def ingest_memories(
         db.execute(text("SET LOCAL idle_in_transaction_session_timeout = '60s'"))
         acquire_container_lock(db, principal.user_id, container_tag)
 
-        for fact_item, embedding in zip(kept_facts, embeddings, strict=True):
+        for (fact_item, tainted_by_chunk), embedding in zip(kept_facts, embeddings, strict=True):
             is_instruction = is_instruction_like(
-                fact_item.fact, extractor_flag=fact_item.is_instruction
+                fact_item.fact, extractor_flag=fact_item.is_instruction or tainted_by_chunk
             )
             initial_status = decide_initial_status(effective_trust, is_instruction)
 
@@ -541,23 +603,26 @@ def ingest_memories(
                 )
                 db.add(quarantined_mem)
                 db.flush()
+                q_detail: dict[str, object] = {
+                    "reason": (
+                        "low_effective_trust"
+                        if effective_trust == "low"
+                        else "instruction_requires_high_trust"
+                    ),
+                    "source": source,
+                    "declared_trust": declared_trust,
+                    "effective_trust": effective_trust,
+                    "is_instruction": is_instruction,
+                }
+                if tainted_by_chunk:
+                    q_detail["tainted_by_chunk"] = True
                 db.add(
                     MemoryEvent(
                         user_id=principal.user_id,
                         memory_id=quarantined_mem.id,
                         event="quarantined",
                         actor=actor,
-                        detail={
-                            "reason": (
-                                "low_effective_trust"
-                                if effective_trust == "low"
-                                else "instruction_requires_high_trust"
-                            ),
-                            "source": source,
-                            "declared_trust": declared_trust,
-                            "effective_trust": effective_trust,
-                            "is_instruction": is_instruction,
-                        },
+                        detail=q_detail,
                     )
                 )
                 db.flush()
@@ -581,6 +646,7 @@ def ingest_memories(
                 raw_input_id=raw_input_id,
                 created_by_key_id=principal.key_id,
                 respect_trust_comparison=True,
+                tainted_by_chunk=tainted_by_chunk,
                 judge_budget=judge_budget,
                 stats=judge_stats,
             )

@@ -53,6 +53,7 @@
 - `anyio 4.16.0`: verified `anyio.to_thread.run_sync` used to keep SQLAlchemy user upsert sync inside async OAuth callback.
 - **Pre-Step 8 Ollama verification (`llama3.2` + `nomic-embed-text`):** Live `scripts/ollama_smoke.py` and live 20-fact `add_memories` ran cleanly (`90.22s` with `OllamaProvider(timeout=240.0)`; `ReadTimeout` at default `timeout=60.0s`).
 - **Pre-Step 8 7–8B `scripts/ollama_smoke.py` check:** **Not verified.** `mistral:7b` (4.4 GB) pull was aborted during Pre-Step 8 because host download speed (`~1.1–1.6 MB/s`) projected a 45–65 minute download on a machine with ~3.7 GiB free RAM.
+- **Live Google OAuth login:** **Not verified** against live Google OAuth endpoints (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` unconfigured in local dev; tested offline via `httpx2.MockTransport` and `joserfc` RS256 ID tokens only).
 
 ## 4. Decisions
 - Logged all Pre-Step 8 and Step 8 architectural choices in `DECISIONS.md`:

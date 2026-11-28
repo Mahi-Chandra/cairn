@@ -10,9 +10,9 @@
     <thead>
       <tr>
         <th>Fact (Untrusted Data)</th>
-        <th>Container</th>
+        <th>Container / Key</th>
         <th>Source / Trust</th>
-        <th>Reason / Flags</th>
+        <th>Reason / Similar Active Facts</th>
         <th>Created</th>
         <th>Decision</th>
       </tr>
@@ -21,17 +21,33 @@
       {% for item in items %}
       <tr>
         <td>{{ item.fact }}</td>
-        <td><code>{{ item.container_tag }}</code></td>
+        <td>
+          <code>{{ item.container_tag }}</code>
+          <div class="muted">Key: {{ item.created_by_key_name or "(deleted key)" }}</div>
+        </td>
         <td>{{ item.source }} / {{ item.trust }}</td>
         <td>
           <span class="badge">{{ item.reason }}</span>
           {% if item.is_instruction %}<span class="badge">instruction_like</span>{% endif %}
+          {% if item.similar_active_facts %}
+          <div class="muted">Similar active facts (read-only; approve may supersede/corroborate):</div>
+          <ul>
+            {% for cand in item.similar_active_facts %}
+            <li>{{ cand.fact }} <span class="badge">{{ cand.source }} / {{ cand.trust }}</span></li>
+            {% endfor %}
+          </ul>
+          {% else %}
+          <div class="muted">No similar active facts above threshold.</div>
+          {% endif %}
         </td>
         <td>{{ item.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</td>
         <td>
+          {% if item.is_instruction %}
+          <div class="warn">Warning: approving activates an instruction-like item.</div>
+          {% endif %}
           <form class="inline-form" method="post" action="/review/{{ item.id }}/approve">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-            <button type="submit" class="primary">Approve</button>
+            <button type="submit" class="primary">{% if item.is_instruction %}Approve Instruction{% else %}Approve{% endif %}</button>
           </form>
           <form class="inline-form" method="post" action="/review/{{ item.id }}/reject">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

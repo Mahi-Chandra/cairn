@@ -594,6 +594,7 @@ def test_get_provider_selects_from_settings() -> None:
         SESSION_SECRET=secret,
         LLM_PROVIDER="ollama",
         OLLAMA_BASE_URL="http://ollama.local:11434/",
+        LLM_TIMEOUT_SECONDS=45.0,
         EMBED_MODEL="custom-embed",
         EXTRACT_MODEL="custom-extract",
         EMBED_DIM=EXPECTED_EMBED_DIM,
@@ -605,6 +606,8 @@ def test_get_provider_selects_from_settings() -> None:
         assert ollama_provider.embed_model == "custom-embed"
         assert ollama_provider.extract_model == "custom-extract"
         assert ollama_provider.embed_dim == EXPECTED_EMBED_DIM
+        assert ollama_provider._client.timeout.read == pytest.approx(45.0)
+        assert Settings(SESSION_SECRET=secret).LLM_TIMEOUT_SECONDS == pytest.approx(120.0)
     finally:
         ollama_provider.close()
 
