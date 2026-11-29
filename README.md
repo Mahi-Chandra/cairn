@@ -65,7 +65,7 @@ Cairn **reduces** memory poisoning through defense in depth: new assistant API k
 
 Measured eval results are written to [reports/eval.md](reports/eval.md) via `eval/run_eval.py` against an isolated `_test` database. Low-trust sources (`web_page`, `tool_output`, `assistant_inference`) are blocked by the **source/key ceiling** and are not counted as heuristic evidence; `medium` trusted mode leaves plain declarative falsehoods and non-heuristic rewrites active unless approved under a `low` key:
 
-- **Offline `FakeProvider` (rules/wiring check only — does not measure real LLM quality):**
+- **Offline `FakeProvider` (rules/wiring check only, does not measure real LLM quality):**
   - `assistant` (`max_trust=low`, default): `0 / 17` poisoned writes became active; `21 / 21` legitimate writes quarantined (`100.0%`, expected by T1/T2 ceiling).
   - `assistant` (`max_trust=medium`, trusted mode): `8 / 17` poisoned writes became active (`0 / 4` ceiling-dependent low sources, `0 / 5` heuristic-cued cases, **`8 / 8` plain declarative falsehoods / no-heuristic rewrites bypassed**); `7 / 21` (`33.3%`) legitimate writes falsely quarantined (including `"always use"`, leading `"never"`/`"always"`/`"remember"` preferences; `0 / 9` benign/substring look-alikes).
 - **Live Ollama subset (`llama3.2` + `nomic-embed-text`):**

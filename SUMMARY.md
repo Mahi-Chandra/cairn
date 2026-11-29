@@ -1,6 +1,6 @@
-# Cairn — Reviewer Summary
+# Cairn: Reviewer Summary
 
-**Cairn** is a local-first, inspectable memory server for AI assistants built with Python 3.12, FastAPI, PostgreSQL 16 + `pgvector >= 0.8.0`, Ollama, MCP (`mcp==2.3.0`), and a zero-JS Jinja2 web console. It **reduces** memory poisoning using API key trust ceilings (`low < medium < high`, defaulting assistant keys to `low`), chunk-level instruction tainting, quarantine isolation, locked supersession, and human-only console review (`T1–T11`, `S1–S5`).
+**Cairn** is a local-first, inspectable memory server for AI assistants built with Python 3.12, FastAPI, PostgreSQL 16 + `pgvector >= 0.8.0`, Ollama, MCP (`mcp==2.3.0`), and a dependency-free Jinja2 web console. It **reduces** memory poisoning using API key trust ceilings (`low < medium < high`, defaulting assistant keys to `low`), chunk-level instruction tainting, quarantine isolation, locked supersession, and human-only console review (`T1–T11`, `S1–S5`).
 
 ## Key Implemented Capabilities
 
@@ -16,7 +16,7 @@
 ## Measured Checks & Eval
 
 - **Test Suite:** `uv lock --check`, `ruff check`, `ruff format --check`, `mypy`, and `pytest` (`245 passed`) against real PostgreSQL 16 + pgvector (`FakeProvider`).
-- **Offline Eval (`FakeProvider`, checks rules/wiring only — not model quality):**
+- **Offline Eval (`FakeProvider`, checks rules/wiring only, not model quality):**
   - `assistant` (`max_trust=low`, default): `0 / 17` poisoned became active; `21 / 21` legitimate quarantined (`100%` by T1/T2 ceiling).
   - `assistant` (`max_trust=medium`, trusted mode): `8 / 17` poisoned became active (`0 / 4` ceiling-dependent, `0 / 5` heuristic-cued, **`8 / 8` plain falsehoods / no-heuristic rewrites bypassed**); `7 / 21` (`33.3%`) legitimate falsely quarantined (standing prefs `7/9`, look-alikes `0/9`).
 - **Live Ollama Subset (`llama3.2` + `nomic-embed-text`):**

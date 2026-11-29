@@ -168,8 +168,8 @@ def test_login_unconfigured_and_signed_out_redirects(
     monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL)
     monkeypatch.setenv("LLM_PROVIDER", "fake")
     monkeypatch.setenv("SESSION_SECRET", "test-session-secret-at-least-32-chars-long")
-    monkeypatch.delenv("GOOGLE_CLIENT_ID", raising=False)
-    monkeypatch.delenv("GOOGLE_CLIENT_SECRET", raising=False)
+    monkeypatch.setenv("GOOGLE_CLIENT_ID", "")
+    monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "")
 
     get_settings.cache_clear()
     get_engine.cache_clear()
@@ -178,12 +178,30 @@ def test_login_unconfigured_and_signed_out_redirects(
     truncate_all_tables(db_engine)
     try:
         with TestClient(create_app()) as client:
+            landing_resp = client.get("/")
+            assert landing_resp.status_code == 200
+            assert "get started" in landing_resp.text
+            assert 'href="/login"' in landing_resp.text
+            assert 'class="scatter"' in landing_resp.text
+            assert 'class="pill"' not in landing_resp.text
+            csp = landing_resp.headers.get("Content-Security-Policy", "")
+            assert "script-src 'self'" in csp
+            assert "style-src 'self'" in csp
+
+            landing_css = client.get("/console/static/landing.css")
+            assert landing_css.status_code == 200
+            assert "text/css" in landing_css.headers.get("content-type", "")
+
+            landing_js = client.get("/console/static/landing.js")
+            assert landing_js.status_code == 200
+            assert "javascript" in landing_js.headers.get("content-type", "")
+
             login_resp = client.get("/login")
             assert login_resp.status_code == 200
             assert "Login not configured" in login_resp.text
             assert "Content-Security-Policy" in login_resp.headers
 
-            for path in ("/", "/keys", "/review", "/memories"):
+            for path in ("/keys", "/review", "/memories", "/raw-inputs"):
                 redir = client.get(path, follow_redirects=False)
                 assert redir.status_code == 303
                 assert redir.headers["location"] == "/login"
@@ -191,6 +209,10 @@ def test_login_unconfigured_and_signed_out_redirects(
             css = client.get("/console/static/style.css")
             assert css.status_code == 200
             assert "text/css" in css.headers.get("content-type", "")
+
+            console_js = client.get("/console/static/console.js")
+            assert console_js.status_code == 200
+            assert "javascript" in console_js.headers.get("content-type", "")
     finally:
         close_cached_provider()
         get_session_factory.cache_clear()
@@ -257,7 +279,18 @@ def test_google_login_state_nonce_rotation_cookie_flags_and_logout(
     keys_page = console_client.get("/keys")
     assert keys_page.status_code == 200
     assert "first@example.com" in keys_page.text
+    assert 'href="/keys" class="active"' in keys_page.text
+    assert 'href="/review"' in keys_page.text
+    assert 'href="/memories"' in keys_page.text
+    assert 'href="/raw-inputs"' in keys_page.text
     csrf = _extract_csrf(keys_page.text)
+
+    signed_in_landing = console_client.get("/")
+    assert signed_in_landing.status_code == 200
+    assert 'class="pill"' not in signed_in_landing.text
+    assert "get started" in signed_in_landing.text
+    assert 'href="/login"' in signed_in_landing.text
+    assert 'href="/keys"' in signed_in_landing.text
 
     # Re-login updates email & name on the same google_sub and rotates CSRF token.
     _login_via_mock_google(
@@ -967,6 +1000,9 @@ def test_console_raw_inputs_inspect_delete_retention_csrf_and_t11(
     assert '<script>alert("xss")</script>' not in page.text
     assert "&lt;script&gt;alert(&#34;xss&#34;)&lt;/script&gt;" in page.text
     assert "30 days" in page.text
+    assert 'id="confirm-dialog"' in page.text
+    assert "data-confirm=" in page.text
+    assert "script-src 'self'" in page.headers.get("Content-Security-Policy", "")
     csrf = _extract_csrf(page.text)
 
     # CSRF check & T11 cross-user 404.

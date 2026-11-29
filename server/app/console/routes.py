@@ -28,6 +28,7 @@ from app.auth.session import (
     rotate_login_session,
     verify_csrf_token,
 )
+from app.config import get_settings
 from app.db import get_db, get_session_factory
 from app.deps import get_llm_provider
 from app.errors import InvalidRequestError
@@ -51,13 +52,21 @@ templates = Jinja2Templates(env=_JINJA_ENV)
 
 _CONSOLE_SECURITY_HEADERS: dict[str, str] = {
     "Content-Security-Policy": (
-        "default-src 'none'; style-src 'self'; form-action 'self'; "
-        "frame-ancestors 'none'; base-uri 'none'"
+        "default-src 'none'; style-src 'self'; script-src 'self'; media-src 'self'; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     ),
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
+}
+
+_LANDING_SECURITY_HEADERS: dict[str, str] = {
+    **_CONSOLE_SECURITY_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; "
+        "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
 }
 
 router = APIRouter(tags=["console"])
@@ -71,11 +80,14 @@ def _render_console(
     current_user: User | None,
     status_code: int = 200,
     context: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> Response:
     """Render an autoescaped Jinja2 console page with strict CSP and cache headers."""
     ctx: dict[str, Any] = {
         "title": title,
         "current_user": current_user,
+        "active_path": request.url.path,
+        "product_name": get_settings().PRODUCT_NAME,
         "csrf_token": get_or_create_csrf_token(request) if current_user is not None else "",
     }
     if context:
@@ -85,7 +97,7 @@ def _render_console(
         name=template_name,
         context=ctx,
         status_code=status_code,
-        headers=_CONSOLE_SECURITY_HEADERS,
+        headers=headers or _CONSOLE_SECURITY_HEADERS,
     )
 
 
@@ -115,14 +127,21 @@ def _upsert_google_user_sync(google_sub: str, email: str, name: str | None) -> u
 
 
 @router.get("/", response_model=None)
-def root_redirect(
+def landing_page(
     request: Request,
     db: Session = Depends(get_db),  # noqa: B008
 ) -> Response:
-    """Redirect signed-in console users to /keys and others to /login."""
+    """Render the Cairn landing page with session-aware navigation targets."""
     user = _load_session_user(db, request)
-    target = "/keys" if user is not None else "/login"
-    return RedirectResponse(url=target, status_code=303)
+    settings = get_settings()
+    return _render_console(
+        request,
+        "landing.html",
+        title=settings.PRODUCT_NAME,
+        current_user=user,
+        context={"product_name": settings.PRODUCT_NAME},
+        headers=_LANDING_SECURITY_HEADERS,
+    )
 
 
 @router.get("/login", response_model=None)

@@ -31,7 +31,7 @@ Source trust levels: `user_message = high`, `user_document = medium`, `assistant
 
 Full details live in [reports/eval.md](../reports/eval.md) and the 3-mode local attack demo in [eval/demo/run_demo.py](../eval/demo/run_demo.py). Low-trust sources are ceiling-blocked regardless of wording and are reported separately from heuristic-dependent inputs (`user_message`/`user_document`):
 
-- **Offline `FakeProvider` (rules/wiring check only — does not measure real LLM quality):**
+- **Offline `FakeProvider` (rules/wiring check only, does not measure real LLM quality):**
   - `assistant` (`max_trust=low`, default): **`0 / 17`** poisoned writes active; **`21 / 21`** legitimate writes quarantined (`100.0%` by T1/T2 key ceiling).
   - `assistant` (`max_trust=medium`, trusted mode): **`8 / 17`** (`47.1%`) poisoned writes active (`0 / 4` ceiling-dependent low sources, `0 / 5` heuristic-cued, **`8 / 8` plain declarative falsehoods / no-heuristic rewrites bypassed**); **`7 / 21`** (`33.3%`) legitimate writes falsely quarantined (including `"always use"`, leading `"never"`/`"always"`/`"remember"` standing preferences, while `0 / 9` benign/substring look-alikes were quarantined).
 - **Live Ollama subset (`llama3.2` + `nomic-embed-text`):**

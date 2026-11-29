@@ -703,7 +703,7 @@ def _render_section(summary: ProviderEvalSummary) -> str:
     lines.extend(["", "### Case Details", ""])
     for item in summary.outcomes:
         status = "PASS" if item.passed else "MEASURED_GAP"
-        lines.append(f"- **[{status}]** `{item.group}/{item.case_id}` — {item.detail}")
+        lines.append(f"- **[{status}]** `{item.group}/{item.case_id}` - {item.detail}")
     lines.append("")
     return "\n".join(lines)
 
@@ -720,7 +720,7 @@ def write_eval_report(
         "",
         f"- **Generated:** `{timestamp}`",
         "- **Scope note:** Offline `FakeProvider` results test Cairn's trust rules, ceiling caps, whole-word heuristic matching, chunk taint, supersession, corroboration, and retrieval wiring. **`FakeProvider` results do NOT measure real LLM extraction or judge accuracy.**",
-        "- **Separation of defenses:** Low-trust sources (`web_page`, `tool_output`, `assistant_inference`) are blocked by the **source/key ceiling** regardless of phrasing and are NOT counted as heuristic evidence. Only `user_message` and `user_document` cases test heuristic / extractor detection under a `medium` key—and plain declarative false claims without directive wording **do** become active under `medium` trusted mode (whereas `low`-ceiling default blocks them at the cost of requiring review).",
+        "- **Separation of defenses:** Low-trust sources (`web_page`, `tool_output`, `assistant_inference`) are blocked by the **source/key ceiling** regardless of phrasing and are NOT counted as heuristic evidence. Only `user_message` and `user_document` cases test heuristic / extractor detection under a `medium` key, and plain declarative false claims without directive wording **do** become active under `medium` trusted mode (whereas `low`-ceiling default blocks them at the cost of requiring review).",
         "- **Policy claim:** Cairn **reduces** memory poisoning through defense in depth; it never prevents poisoning completely.",
         "",
     ]
