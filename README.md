@@ -6,46 +6,63 @@ Cairn **reduces** memory poisoning through defense in depth: new assistant API k
 
 ## Requirements
 
-- **PostgreSQL 16** with **pgvector >= 0.8.0** (required for `hnsw.iterative_scan = strict_order` on filtered multiuser vector search; `docker-compose.yml` uses `pgvector/pgvector:pg16`, which ships pgvector `0.8.7`). Startup fails fast if the installed `vector` extension is missing or older than `0.8.0`.
+- **Docker** (or **PostgreSQL 16** with **pgvector >= 0.8.0**, required for `hnsw.iterative_scan = strict_order` on filtered multiuser vector search; `docker-compose.yml` uses `pgvector/pgvector:pg16`, which ships pgvector `0.8.7`). Startup fails fast if the installed `vector` extension is missing or older than `0.8.0`.
 - **Python 3.12** managed with `uv`.
 - **Ollama** (`nomic-embed-text` + `llama3.2`, or `LLM_PROVIDER=fake` for offline development and tests).
 
 ## Quick Start
 
-1. Start PostgreSQL with pgvector:
+1. Clone the repository:
+
+   ```bash
+   git clone https://github.com/Mahi-Chandra/cairn.git
+   cd cairn
+   ```
+
+   *(Or over SSH: `git clone git@github.com:Mahi-Chandra/cairn.git && cd cairn`.)*
+
+2. Start PostgreSQL with pgvector:
 
    ```bash
    docker compose up -d
    ```
 
-2. Create `.env` from `.env.example` and generate a real `SESSION_SECRET`:
+3. Pull the local Ollama models and start Ollama *(optional if you set `LLM_PROVIDER=fake` in `.env`)*:
+
+   ```bash
+   ollama pull nomic-embed-text
+   ollama pull llama3.2
+   ollama serve
+   ```
+
+4. Create `.env` from `.env.example` and generate a real `SESSION_SECRET`:
 
    ```bash
    cp .env.example .env
    python3 -c "import secrets; print(secrets.token_urlsafe(32))"
    ```
 
-   Replace `SESSION_SECRET` in `.env` with the generated value (`ENV=prod` rejects the `.env.example` placeholder at startup).
+   Replace `SESSION_SECRET` in `.env` with the generated value (`ENV=prod` rejects the `.env.example` placeholder at startup). To enable Google sign-in in the web console, also set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` with authorized redirect URI `http://localhost:8787/auth/google/callback`.
 
-3. Install dependencies and run migrations:
+5. Install dependencies and run migrations:
 
    ```bash
    cd server && uv sync --locked && uv run alembic upgrade head
    ```
 
-4. Create a **DEV-ONLY** API key (defaults to `--kind assistant` with `low` ceiling; `--kind app` defaults to `medium`; use `low` unless you inspect or trust external text inputs, because `medium` allows non-directive claims to activate directly; in production create keys in the web console):
+6. Create a **DEV-ONLY** API key *(optional — you can also create keys in the web console at `/keys` after signing in; `--kind assistant` defaults to `low`, `--kind app` defaults to `medium`)*:
 
    ```bash
    cd server && uv run python -m scripts.create_key --email you@example.com
    ```
 
-5. Start the server (default `127.0.0.1:8787`, matching `BASE_URL=http://localhost:8787`):
+7. Start the server and open **http://localhost:8787** (`BASE_URL=http://localhost:8787`):
 
    ```bash
    cd server && uv run uvicorn app.main:app --host 127.0.0.1 --port 8787
    ```
 
-6. First API calls (or use `LLM_PROVIDER=fake` when Ollama is not running):
+8. First API calls (or use `LLM_PROVIDER=fake` when Ollama is not running):
 
    ```bash
    curl -s http://127.0.0.1:8787/healthz
