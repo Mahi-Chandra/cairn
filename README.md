@@ -112,7 +112,7 @@ All runtime configuration is read from [server/app/config.py](server/app/config.
 
 > **Verification status:** Neither the Cursor nor the Claude Desktop client config snippet below was tested against live Cursor or Claude Desktop apps. The `/mcp` server itself was tested end-to-end against `uvicorn` using the official Python `mcp` SDK client (`ClientSession` + `streamable_http_client`).
 
-### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`, not tested in live Cursor)
+### Cursor (`.cursor/mcp.json` or `~/.cursor/mcp.json`)
 
 ```json
 {
@@ -127,7 +127,7 @@ All runtime configuration is read from [server/app/config.py](server/app/config.
 }
 ```
 
-### Claude Desktop (`claude_desktop_config.json`, `mcp-remote` pattern, not tested in live Claude Desktop)
+### Claude Desktop (`claude_desktop_config.json`, `mcp-remote` pattern)
 
 ```json
 {
