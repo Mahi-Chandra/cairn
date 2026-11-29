@@ -9,7 +9,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.errors import InvalidRequestError, TooLargeError
-from app.memory.policy import MemoryStatus, SourceType, TrustLevel
+from app.memory.policy import ClientSource, MemoryStatus, SourceType, TrustLevel
 from app.memory.schemas import (
     CONTAINER_TAG_RE,
     DEFAULT_SEARCH_LIMIT,
@@ -20,7 +20,7 @@ from app.memory.schemas import (
     SearchWhy,
 )
 from app.models import Memory
-from app.providers.base import ExtractionFailedError, FactKind, LLMProvider
+from app.providers.base import ExtractionFailedError, FactAttribute, FactKind, LLMProvider
 
 RRF_K = 60
 CANDIDATE_POOL_SIZE = 50
@@ -141,7 +141,10 @@ def search_memories(
             id=mem.id,
             fact=mem.fact,
             kind=cast(FactKind, mem.kind),
+            attribute=cast(FactAttribute, mem.attribute),
             source=cast(SourceType, mem.source),
+            client_source=cast(ClientSource, mem.client_source),
+            conversation_id=mem.conversation_id,
             trust=trust_level,
             status=cast(MemoryStatus, mem.status),
             unverified=(mem.status == "quarantined"),

@@ -105,7 +105,7 @@ def test_healthz_and_auth_401_www_authenticate_across_routes(
     """/healthz requires no auth; invalid auth on /v1/* and /mcp returns 401 + WWW-Authenticate."""
     health = api_client.get("/healthz")
     assert health.status_code == 200
-    assert health.json() == {"status": "ok"}
+    assert health.json() == {"status": "ok", "llm": "fake", "embeddings": "fake"}
 
     _uid, _kid, revoked_key = _create_user_and_key(db_engine, suffix="revoked", revoked=True)
     bad_headers: list[dict[str, str]] = [
@@ -394,7 +394,7 @@ def test_body_size_cap_256kb_and_oversized_content_q_413(
     assert rest_big.json()["error"]["code"] == "too_large"
 
     mcp_big_bytes = (
-        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"add_memory","arguments":{"content":"'
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ingest","arguments":{"text":"'
         + (b"y" * (256 * 1024 + 50))
         + b'"}}}'
     )
@@ -631,7 +631,7 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
             assert third_body["counts"]["quarantine_dropped"] == 1
             assert third_body["memories"] == []
 
-            # MCP add_memory also succeeds and exposes quarantine_dropped=1 in summary text.
+            # MCP ingest queues the job; draining worker enforces quarantine quota gracefully.
             mcp_over_quota = client.post(
                 "/mcp",
                 headers={
@@ -643,17 +643,18 @@ def test_per_key_quarantine_quota_enforced_and_restored_after_delete(
                     "id": 77,
                     "method": "tools/call",
                     "params": {
-                        "name": "add_memory",
+                        "name": "ingest",
                         "arguments": {
-                            "content": "Quarantined web fact via MCP.",
-                            "source": "web_page",
+                            "text": "Quarantined web fact via MCP.",
+                            "origin": "pasted",
+                            "source": "other",
                         },
                     },
                 },
             )
             assert mcp_over_quota.status_code == 200
             mcp_text = mcp_over_quota.json()["result"]["content"][0]["text"]
-            assert "quarantine_dropped=1" in mcp_text
+            assert "Accepted for background extraction" in mcp_text
 
             # High-trust active facts still succeed for Key A and Key B retains its own quota.
             active_ok = client.post(

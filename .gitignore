@@ -17,8 +17,9 @@ build/
 # OS files
 .DS_Store
 
-# Local database dumps and model files
+# Local database dumps, PDFs, and model files
 *.sql
 *.dump
 *.bin
 *.gguf
+*.pdf

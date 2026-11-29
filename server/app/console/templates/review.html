@@ -11,20 +11,56 @@
         <thead>
           <tr>
             <th>Pending on Page</th>
+            <th>Total Pending</th>
+            <th>Captured This Week</th>
             <th>Instruction-Like</th>
             <th>With Similar Active Facts</th>
+            <th>Providers</th>
           </tr>
         </thead>
         <tbody>
           <tr>
             <td class="stat-value">{{ items | length }}</td>
+            <td class="stat-value">{{ summary.pending_review_count }}</td>
+            <td class="stat-value">{{ summary.captured_this_week }}</td>
             <td class="stat-value">{{ items | selectattr("is_instruction") | list | length }}</td>
             <td class="stat-value">{{ items | selectattr("similar_active_facts") | list | length }}</td>
+            <td>
+              <span class="badge">llm:{{ summary.llm_provider }}</span>
+              <span class="badge">embeddings:{{ summary.embeddings_provider }}</span>
+            </td>
           </tr>
         </tbody>
       </table>
     </div>
   </div>
+
+  {% if groups %}
+  <div class="card">
+    <div class="section-head">
+      <h2>Batch Review by Source &amp; Conversation</h2>
+      <span class="muted">Preview up to 20 items per group and approve clean batches together.</span>
+    </div>
+    {% for group in groups %}
+    <div class="batch-group">
+      <div class="section-head">
+        <strong>{{ group.group_label }} ({{ group.total_count }})</strong>
+        <form class="inline-form" method="post" action="/review/approve-batch" data-confirm-title="Approve batch" data-confirm="Approve all {{ group.total_count }} quarantined item(s) from {{ group.group_label }}?">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="client_source" value="{{ group.client_source }}">
+          <input type="hidden" name="conversation_id" value="{{ group.conversation_id or '' }}">
+          <button type="submit" class="primary">Approve all from this batch ({{ group.total_count }})</button>
+        </form>
+      </div>
+      <ul>
+        {% for preview in group.items[:20] %}
+        <li><code>{{ preview.attribute }}</code>: {{ preview.fact }} <span class="muted">({{ preview.reason }})</span></li>
+        {% endfor %}
+      </ul>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
 
   <div class="card fill-card">
     <h2>Quarantined Facts</h2>
@@ -36,7 +72,7 @@
             <th>Fact (Untrusted Data)</th>
             <th>Container</th>
             <th>API Key</th>
-            <th>Source</th>
+            <th>Source / Client</th>
             <th>Trust</th>
             <th>Reason</th>
             <th>Created</th>
@@ -49,11 +85,15 @@
             <td class="fact-cell">{{ item.fact }}</td>
             <td><code>{{ item.container_tag }}</code></td>
             <td>{{ item.created_by_key_name or "(deleted key)" }}</td>
-            <td><span class="badge">{{ item.source }}</span></td>
+            <td>
+              <span class="badge">{{ item.source }}</span>
+              <span class="badge">{{ item.client_source }}</span>
+            </td>
             <td><span class="badge">{{ item.trust }}</span></td>
             <td>
               <span class="badge">{{ item.reason }}</span>
               {% if item.is_instruction %}<span class="badge">instruction_like</span>{% endif %}
+              {% if item.sensitive %}<span class="badge">sensitive</span>{% endif %}
             </td>
             <td class="nowrap muted">{{ item.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</td>
             <td class="actions-cell">

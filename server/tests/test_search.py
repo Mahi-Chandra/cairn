@@ -661,6 +661,7 @@ def test_search_multi_user_hnsw_iterative_scan_finds_all_user_matches(
         # Force the HNSW planner path inside the uncommitted test transaction so we prove
         # search.py's exact SQL uses ix_memories_embedding_hnsw and needs iterative_scan.
         db_session.execute(text("DROP INDEX ix_memories_user_container_status"))
+        db_session.execute(text("DROP INDEX ix_memories_user_container_attr"))
         db_session.execute(text("SET LOCAL enable_seqscan = off"))
 
         explain_rows = db_session.execute(

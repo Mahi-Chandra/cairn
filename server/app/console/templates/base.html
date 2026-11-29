@@ -23,6 +23,7 @@
       </a>
       {% if current_user %}
       <nav>
+        <a href="/about"{% if active_path == "/about" %} class="active"{% endif %}>What Cairn Knows</a>
         <a href="/keys"{% if active_path == "/keys" %} class="active"{% endif %}>API Keys</a>
         <a href="/review"{% if active_path == "/review" %} class="active"{% endif %}>Review Queue</a>
         <a href="/memories"{% if active_path == "/memories" %} class="active"{% endif %}>Memories</a>

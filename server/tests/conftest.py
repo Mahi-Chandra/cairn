@@ -14,11 +14,13 @@ from sqlalchemy.orm import Session, sessionmaker
 
 os.environ.setdefault("SESSION_SECRET", "test-session-secret-at-least-32-chars-long")
 os.environ.setdefault("LLM_PROVIDER", "fake")
+os.environ.setdefault("ENABLE_INGEST_WORKER", "false")
 
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
     "postgresql+psycopg://cairn:cairn@localhost:5432/cairn_test",
 )
+os.environ.setdefault("DATABASE_URL", TEST_DATABASE_URL)
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = SERVER_DIR / "alembic.ini"
@@ -80,7 +82,7 @@ def truncate_all_tables(engine: Engine) -> None:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE users, api_keys, raw_inputs, memories, memory_events "
+                "TRUNCATE TABLE users, api_keys, raw_inputs, memories, memory_events, rate_limit_buckets "
                 "RESTART IDENTITY CASCADE"
             )
         )

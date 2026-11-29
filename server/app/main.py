@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint, middleware, REST v1 routes, and MCP mount."""
+"""FastAPI application entrypoint, middleware, REST v1 routes, worker, and MCP mount."""
 
 import logging
 import time
@@ -15,12 +15,18 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.api.v1 import router as v1_router
 from app.auth.rate_limit import reset_rate_limiter
 from app.auth.session import SESSION_COOKIE_NAME, SESSION_MAX_AGE_SECONDS
-from app.config import get_settings, validate_startup_settings
+from app.config import get_provider_health_names, get_settings, validate_startup_settings
 from app.console import CONSOLE_STATIC_DIR, console_router
-from app.db import get_engine, verify_pgvector_version
+from app.db import (
+    get_engine,
+    get_session_factory,
+    verify_embedding_schema_dim,
+    verify_pgvector_version,
+)
 from app.errors import RequestBodyLimitMiddleware, register_exception_handlers
 from app.mcp_server.auth import MCPBearerAuthMiddleware
 from app.mcp_server.server import create_mcp_http_app, create_mcp_server
+from app.memory.worker import BackgroundIngestWorker
 from app.providers.factory import close_cached_provider, get_cached_provider
 
 logger = logging.getLogger("app.request")
@@ -70,16 +76,30 @@ class RequestLoggingMiddleware:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Validate startup settings, Postgres extensions, provider, and MCP session manager."""
+    """Validate startup settings, Postgres extensions/schema, provider, worker, and MCP."""
     settings = get_settings()
     validate_startup_settings(settings)
-    verify_pgvector_version(get_engine())
-    get_cached_provider()
+    engine = get_engine()
+    verify_pgvector_version(engine)
+    verify_embedding_schema_dim(engine, settings.EMBED_DIM)
+    provider = get_cached_provider()
+    worker: BackgroundIngestWorker | None = None
+    if settings.ENABLE_INGEST_WORKER:
+        worker = BackgroundIngestWorker(
+            session_factory=get_session_factory(),
+            provider=provider,
+            daily_cap=settings.EXTRACTION_DAILY_CAP_PER_KEY,
+            poll_seconds=settings.INGEST_WORKER_POLL_SECONDS,
+        )
+        worker.start()
+
     mcp_server: MCPServer[object] = application.state.mcp_server
     try:
         async with mcp_server.session_manager.run():
             yield
     finally:
+        if worker is not None:
+            worker.stop()
         close_cached_provider()
         reset_rate_limiter()
 
@@ -128,8 +148,13 @@ def create_app() -> FastAPI:
 
     @application.get("/healthz")
     def healthz() -> dict[str, str]:
-        """Return server health status."""
-        return {"status": "ok"}
+        """Return server health status and active provider names (no keys or prefixes)."""
+        providers = get_provider_health_names(get_settings())
+        return {
+            "status": "ok",
+            "llm": providers["llm"],
+            "embeddings": providers["embeddings"],
+        }
 
     return application
 

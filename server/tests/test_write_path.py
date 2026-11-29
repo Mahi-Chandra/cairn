@@ -810,8 +810,32 @@ def test_supersession_similarity_boundary_080_included_079_excluded_s1(
         principal.user_id,
         "boundary",
         _cosine_vector(1.0),
+        similarity_threshold=0.80,
     )
     assert [c.id for c in candidates] == [mem_080.id]
+
+    mem_070 = _insert_memory(
+        db_session,
+        user_id=principal.user_id,
+        container_tag="boundary_default",
+        fact="Exactly 0.70 similarity",
+        embedding=_cosine_vector(0.70),
+    )
+    _insert_memory(
+        db_session,
+        user_id=principal.user_id,
+        container_tag="boundary_default",
+        fact="Below 0.69 similarity",
+        embedding=_cosine_vector(0.69),
+    )
+    db_session.commit()
+    default_candidates = find_supersession_candidates(
+        db_session,
+        principal.user_id,
+        "boundary_default",
+        _cosine_vector(1.0),
+    )
+    assert [c.id for c in default_candidates] == [mem_070.id]
 
 
 def test_supersession_similarity_threshold_top5_and_scoping_s1_t11(db_session: Session) -> None:

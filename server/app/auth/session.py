@@ -1,4 +1,4 @@
-"""Signed cookie session management, login rotation, and CSRF token verification."""
+"""Signed cookie session management, session versioning, login rotation, and CSRF tokens."""
 
 import secrets
 import uuid
@@ -8,6 +8,7 @@ from fastapi import HTTPException, Request
 SESSION_COOKIE_NAME = "cairn_session"
 SESSION_MAX_AGE_SECONDS = 12 * 60 * 60
 SESSION_USER_ID_KEY = "user_id"
+SESSION_VERSION_KEY = "session_version"
 SESSION_CSRF_KEY = "csrf_token"
 
 
@@ -22,10 +23,23 @@ def get_session_user_id(request: Request) -> uuid.UUID | None:
         return None
 
 
-def rotate_login_session(request: Request, user_id: uuid.UUID) -> str:
-    """Clear any prior session data, store only user_id, and mint a fresh CSRF token."""
+def get_session_version(request: Request) -> int | None:
+    """Return the session_version stored in the cookie session, or None if missing/invalid."""
+    raw_ver = request.session.get(SESSION_VERSION_KEY)
+    if isinstance(raw_ver, bool) or not isinstance(raw_ver, int):
+        return None
+    return raw_ver
+
+
+def rotate_login_session(
+    request: Request,
+    user_id: uuid.UUID,
+    session_version: int = 1,
+) -> str:
+    """Clear prior session data, store user_id & session_version, and mint a fresh CSRF token."""
     request.session.clear()
     request.session[SESSION_USER_ID_KEY] = str(user_id)
+    request.session[SESSION_VERSION_KEY] = session_version
     csrf_token = secrets.token_urlsafe(32)
     request.session[SESSION_CSRF_KEY] = csrf_token
     return csrf_token

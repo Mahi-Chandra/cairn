@@ -19,11 +19,13 @@ def get_principal(
 ) -> Principal:
     """Authenticate Bearer key, close auth transaction before slow work, and enforce rate limit."""
     principal = authenticate_api_key(db, authorization)
-    # Release any read-only auth transaction/connection before LLM or embedding calls run.
+    # Release any read-only auth transaction/connection before rate-limit/LLM calls run.
     if db.in_transaction():
         db.rollback()
     request.state.cairn_key_id = str(principal.key_id)
-    check_key_rate_limit(principal.key_id)
+    check_key_rate_limit(principal.key_id, db=db)
+    if db.in_transaction():
+        db.rollback()
     return principal
 
 

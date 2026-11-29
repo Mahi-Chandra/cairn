@@ -11,6 +11,7 @@ from sqlalchemy import (
     CheckConstraint,
     Computed,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -26,15 +27,20 @@ from app.db import Base
 
 CONTAINER_TAG_PATTERN = "^[A-Za-z0-9._:-]{1,64}$"
 TRUST_LEVELS = ("low", "medium", "high")
-KEY_KINDS = ("assistant", "app")
+KEY_KINDS = ("assistant", "app", "self_chat")
+ORIGIN_TYPES = ("typed_by_user", "pasted", "tool_output")
+CLIENT_SOURCES = ("claude_desktop", "claude_code", "export", "other")
+INGEST_JOB_STATUSES = ("pending", "pending_extraction", "processing", "completed", "failed")
 SOURCE_TYPES = (
     "user_message",
+    "self_chat",
     "user_document",
     "assistant_inference",
     "tool_output",
     "web_page",
 )
-MEMORY_KINDS = ("stable", "recent")
+MEMORY_KINDS = ("stable", "recent", "fact", "preference", "decision", "project", "goal")
+FACT_ATTRIBUTES = ("location", "employer", "school", "project", "preference", "goal", "other")
 MEMORY_STATUSES = ("active", "quarantined", "superseded", "rejected")
 MEMORY_EVENT_TYPES = (
     "created",
@@ -66,6 +72,11 @@ class User(Base):
     google_sub: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
     email: Mapped[str] = mapped_column(Text, nullable=False)
     name: Mapped[str | None] = mapped_column(Text, nullable=True)
+    session_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("1"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -107,7 +118,7 @@ class ApiKey(Base):
 
 
 class RawInput(Base):
-    """Submitted raw input payload before or alongside fact extraction."""
+    """Submitted raw input payload and async extraction job state."""
 
     __tablename__ = "raw_inputs"
     __table_args__ = (
@@ -119,6 +130,27 @@ class RawInput(Base):
             _in_check("declared_source", SOURCE_TYPES),
             name="ck_raw_inputs_declared_source",
         ),
+        CheckConstraint(
+            _in_check("origin", ORIGIN_TYPES),
+            name="ck_raw_inputs_origin",
+        ),
+        CheckConstraint(
+            _in_check("client_source", CLIENT_SOURCES),
+            name="ck_raw_inputs_client_source",
+        ),
+        CheckConstraint(
+            _in_check("status", INGEST_JOB_STATUSES),
+            name="ck_raw_inputs_status",
+        ),
+        Index(
+            "uq_raw_inputs_key_source_key",
+            "key_id",
+            "source_key",
+            unique=True,
+            postgresql_where=text("key_id IS NOT NULL AND source_key IS NOT NULL"),
+        ),
+        Index("ix_raw_inputs_queue", "status", "next_attempt_at"),
+        Index("ix_raw_inputs_key_created", "key_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -134,6 +166,47 @@ class RawInput(Base):
     container_tag: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     declared_source: Mapped[str] = mapped_column(Text, nullable=False)
+    origin: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        server_default=text("'typed_by_user'"),
+    )
+    client_source: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        server_default=text("'other'"),
+    )
+    conversation_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    message_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    explicit_intent: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+    )
+    status: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        server_default=text("'completed'"),
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+    )
+    next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    extraction_counts: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+    )
     key_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("api_keys.id", ondelete="SET NULL"),
@@ -160,7 +233,11 @@ class Memory(Base):
             name="ck_memories_fact_length",
         ),
         CheckConstraint(_in_check("kind", MEMORY_KINDS), name="ck_memories_kind"),
+        CheckConstraint(_in_check("attribute", FACT_ATTRIBUTES), name="ck_memories_attribute"),
         CheckConstraint(_in_check("source", SOURCE_TYPES), name="ck_memories_source"),
+        CheckConstraint(
+            _in_check("client_source", CLIENT_SOURCES), name="ck_memories_client_source"
+        ),
         CheckConstraint(
             _in_check("declared_trust", TRUST_LEVELS), name="ck_memories_declared_trust"
         ),
@@ -170,6 +247,14 @@ class Memory(Base):
         ),
         CheckConstraint(_in_check("status", MEMORY_STATUSES), name="ck_memories_status"),
         Index("ix_memories_user_container_status", "user_id", "container_tag", "status"),
+        Index(
+            "ix_memories_user_container_attr",
+            "user_id",
+            "container_tag",
+            "status",
+            "subject",
+            "attribute",
+        ),
         Index(
             "ix_memories_embedding_hnsw",
             "embedding",
@@ -192,6 +277,26 @@ class Memory(Base):
     container_tag: Mapped[str] = mapped_column(Text, nullable=False)
     fact: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
+    attribute: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        server_default=text("'other'"),
+    )
+    subject: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        server_default=text("'user'"),
+    )
+    confidence: Mapped[float] = mapped_column(
+        Float,
+        nullable=False,
+        server_default=text("1.0"),
+    )
+    sensitive: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("false"),
+    )
     embedding: Mapped[list[float]] = mapped_column(Vector(EXPECTED_EMBED_DIM), nullable=False)
     tsv: Mapped[Any] = mapped_column(
         TSVECTOR,
@@ -199,6 +304,13 @@ class Memory(Base):
         nullable=False,
     )
     source: Mapped[str] = mapped_column(Text, nullable=False)
+    client_source: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+        server_default=text("'other'"),
+    )
+    conversation_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    message_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     declared_trust: Mapped[str] = mapped_column(Text, nullable=False)
     effective_trust: Mapped[str] = mapped_column(Text, nullable=False)
     is_instruction: Mapped[bool] = mapped_column(
@@ -277,4 +389,22 @@ class MemoryEvent(Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=text("now()"),
+    )
+
+
+class RateLimitBucket(Base):
+    """Per-key, per-minute counter shared across worker processes."""
+
+    __tablename__ = "rate_limit_buckets"
+
+    key_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("api_keys.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    window_minute: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("1"),
     )

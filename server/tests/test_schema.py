@@ -12,11 +12,18 @@ from app.config import EXPECTED_EMBED_DIM
 from app.models import ApiKey, Memory, MemoryEvent, RawInput, User
 from tests.conftest import TEST_DATABASE_URL, ensure_database_exists, run_alembic
 
-EXPECTED_TABLES = {"users", "api_keys", "raw_inputs", "memories", "memory_events"}
+EXPECTED_TABLES = {
+    "users",
+    "api_keys",
+    "raw_inputs",
+    "memories",
+    "memory_events",
+    "rate_limit_buckets",
+}
 
 
 def _unit_embedding(active_index: int = 0) -> list[float]:
-    """Build a deterministic 768-dimensional unit vector for tests."""
+    """Build a deterministic 512-dimensional unit vector for tests."""
     vec = [0.0] * EXPECTED_EMBED_DIM
     vec[active_index] = 1.0
     return vec
@@ -112,7 +119,10 @@ def test_alembic_upgrade_downgrade_cycle() -> None:
                     )
                 ).all()
                 col_types: dict[str, str] = {str(row[0]): str(row[1]) for row in rows}
-                assert col_types == {"embedding": "vector(768)", "tsv": "tsvector"}
+                assert col_types == {
+                    "embedding": f"vector({EXPECTED_EMBED_DIM})",
+                    "tsv": "tsvector",
+                }
 
                 is_generated = conn.execute(
                     text(

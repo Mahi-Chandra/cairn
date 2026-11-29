@@ -25,6 +25,7 @@ from app.auth.session import (
     clear_session,
     get_or_create_csrf_token,
     get_session_user_id,
+    get_session_version,
     rotate_login_session,
     verify_csrf_token,
 )
@@ -102,23 +103,26 @@ def _render_console(
 
 
 def _load_session_user(db: Session, request: Request) -> User | None:
-    """Return the signed-in User row or clear invalid/stale sessions."""
+    """Return the signed-in User row or clear invalid, stale, or revoked sessions."""
     user_id = get_session_user_id(request)
     if user_id is None:
         return None
     user = db.get(User, user_id)
-    if user is None:
+    session_version = get_session_version(request)
+    if user is None or session_version is None or session_version != user.session_version:
         clear_session(request)
         return None
     return user
 
 
-def _upsert_google_user_sync(google_sub: str, email: str, name: str | None) -> uuid.UUID:
-    """Run synchronous Google user upsert on a short-lived DB session and return user.id."""
+def _upsert_google_user_sync(
+    google_sub: str, email: str, name: str | None
+) -> tuple[uuid.UUID, int]:
+    """Run synchronous Google user upsert and return (user.id, user.session_version)."""
     db = get_session_factory()()
     try:
         user = upsert_google_user(db, google_sub=google_sub, email=email, name=name)
-        return user.id
+        return user.id, user.session_version
     except Exception:
         db.rollback()
         raise
@@ -245,8 +249,10 @@ async def google_oauth_callback(request: Request) -> Response:
         )
 
     display_name = name if isinstance(name, str) and name.strip() else None
-    user_id = await anyio.to_thread.run_sync(_upsert_google_user_sync, sub, email, display_name)
-    rotate_login_session(request, user_id)
+    user_id, session_version = await anyio.to_thread.run_sync(
+        _upsert_google_user_sync, sub, email, display_name
+    )
+    rotate_login_session(request, user_id, session_version=session_version)
     return RedirectResponse(url="/keys", status_code=303)
 
 
@@ -259,6 +265,45 @@ def logout_route(
     verify_csrf_token(request, csrf_token)
     clear_session(request)
     return RedirectResponse(url="/login", status_code=303)
+
+
+@router.post("/sessions/revoke-all", response_model=None)
+def revoke_all_sessions_route(
+    request: Request,
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Bump User.session_version to revoke all active sessions and log out (Section 10.8)."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.revoke_all_user_sessions(db, user_id=user.id)
+    clear_session(request)
+    return RedirectResponse(url="/login", status_code=303)
+
+
+@router.get("/about", response_model=None)
+def about_page(
+    request: Request,
+    db: Session = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Render 'What Cairn knows about you' grouped by attribute with activity summary."""
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    data = service.get_console_about_summary(db, user_id=user.id)
+    return _render_console(
+        request,
+        "about.html",
+        title="What Cairn Knows",
+        current_user=user,
+        context={
+            "grouped_memories": data.grouped_memories,
+            "history_by_memory_id": data.history_by_memory_id,
+            "summary": data.summary,
+        },
+    )
 
 
 @router.get("/keys", response_model=None)
@@ -300,7 +345,9 @@ def create_key_route(
         return RedirectResponse(url="/login", status_code=303)
 
     resolved_max_trust = (
-        max_trust.strip() if max_trust.strip() else ("medium" if kind == "app" else "low")
+        max_trust.strip()
+        if max_trust.strip()
+        else ("medium" if kind in ("app", "self_chat") else "low")
     )
     error_message: str | None = None
     raw_key: str | None = None
@@ -370,7 +417,7 @@ def review_queue_page(
     cursor: str | None = Query(default=None),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> Response:
-    """Render paginated quarantined memories (50/page) awaiting human review."""
+    """Render paginated quarantined memories grouped by source and conversation."""
     user = _load_session_user(db, request)
     if user is None:
         return RedirectResponse(url="/login", status_code=303)
@@ -380,6 +427,8 @@ def review_queue_page(
         limit=service.REVIEW_QUEUE_PAGE_SIZE,
         cursor=cursor,
     )
+    groups = service.group_review_items(page.items)
+    summary = service.get_activity_summary(db, user_id=user.id)
     next_page_url = (
         f"/review?{urlencode({'cursor': page.next_cursor})}"
         if page.next_cursor is not None
@@ -392,9 +441,35 @@ def review_queue_page(
         current_user=user,
         context={
             "items": page.items,
+            "groups": groups,
+            "summary": summary,
             "next_page_url": next_page_url,
         },
     )
+
+
+@router.post("/review/approve-batch", response_model=None)
+def approve_review_batch_route(
+    request: Request,
+    client_source: str = Form(default="other"),
+    conversation_id: str = Form(default=""),
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+    provider: LLMProvider = Depends(get_llm_provider),  # noqa: B008
+) -> Response:
+    """Approve all quarantined memories for a source/conversation batch behind session + CSRF."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.approve_review_batch(
+        db,
+        provider=provider,
+        user_id=user.id,
+        client_source=client_source,
+        conversation_id=conversation_id or None,
+    )
+    return RedirectResponse(url="/review", status_code=303)
 
 
 @router.post("/review/{memory_id}/approve", response_model=None)
@@ -450,6 +525,11 @@ def browse_memories_page(
         status=status,
         cursor=cursor,
     )
+    history = service.get_supersession_history_for_memories(
+        db,
+        user_id=user.id,
+        memory_ids=[mem.id for mem in result.memories],
+    )
     next_page_url: str | None = None
     if result.next_cursor is not None:
         query_params: dict[str, str] = {
@@ -466,6 +546,7 @@ def browse_memories_page(
         current_user=user,
         context={
             "memories": result.memories,
+            "history_by_memory_id": history,
             "next_cursor": result.next_cursor,
             "next_page_url": next_page_url,
             "selected_status": status,
@@ -473,6 +554,32 @@ def browse_memories_page(
             "statuses": MEMORY_STATUSES,
         },
     )
+
+
+@router.post("/memories/{memory_id}/edit", response_model=None)
+def edit_memory_console_route(
+    memory_id: uuid.UUID,
+    request: Request,
+    fact: str = Form(default=""),
+    next_path: str = Form(default="/about"),
+    csrf_token: str = Form(default=""),
+    db: Session = Depends(get_db),  # noqa: B008
+    provider: LLMProvider = Depends(get_llm_provider),  # noqa: B008
+) -> Response:
+    """Edit a user-owned memory in the console behind session + CSRF auth."""
+    verify_csrf_token(request, csrf_token)
+    user = _load_session_user(db, request)
+    if user is None:
+        return RedirectResponse(url="/login", status_code=303)
+    service.edit_console_memory(
+        db,
+        provider=provider,
+        user_id=user.id,
+        memory_id=memory_id,
+        fact_text=fact,
+    )
+    target = next_path if next_path in ("/about", "/memories") else "/about"
+    return RedirectResponse(url=target, status_code=303)
 
 
 @router.post("/memories/{memory_id}/restore", response_model=None)
@@ -495,6 +602,7 @@ def restore_memory_console_route(
 def forget_memory_console_route(
     memory_id: uuid.UUID,
     request: Request,
+    next_path: str = Form(default="/memories"),
     csrf_token: str = Form(default=""),
     db: Session = Depends(get_db),  # noqa: B008
 ) -> Response:
@@ -504,7 +612,8 @@ def forget_memory_console_route(
     if user is None:
         return RedirectResponse(url="/login", status_code=303)
     service.forget_as_console(db, user_id=user.id, memory_id=memory_id)
-    return RedirectResponse(url="/memories", status_code=303)
+    target = next_path if next_path in ("/about", "/memories") else "/memories"
+    return RedirectResponse(url=target, status_code=303)
 
 
 @router.get("/raw-inputs", response_model=None)

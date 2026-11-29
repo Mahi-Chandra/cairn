@@ -42,8 +42,9 @@ def mcp_tool_session(headers: Mapping[str, str] | None) -> Iterator[tuple[Sessio
 
 
 def authenticate_mcp_headers(headers: Mapping[str, str] | None) -> Principal:
-    """Authenticate an MCP HTTP request's headers using a short-lived sync DB session."""
-    with mcp_tool_session(headers) as (_db, principal):
+    """Authenticate an MCP HTTP request's headers and enforce DB-backed key rate limit."""
+    with mcp_tool_session(headers) as (db, principal):
+        check_key_rate_limit(principal.key_id, db=db)
         return principal
 
 
@@ -89,18 +90,15 @@ class MCPBearerAuthMiddleware:
             )
             await response(scope, receive, send)
             return
+        except RateLimitedError as exc:
+            response = error_response(429, exc.code, exc.message)
+            await response(scope, receive, send)
+            return
 
         state = scope.get("state")
         if not isinstance(state, dict):
             state = {}
             scope["state"] = state
         state["cairn_key_id"] = str(principal.key_id)
-
-        try:
-            check_key_rate_limit(principal.key_id)
-        except RateLimitedError as exc:
-            response = error_response(429, exc.code, exc.message)
-            await response(scope, receive, send)
-            return
 
         await self.app(scope, receive, send)

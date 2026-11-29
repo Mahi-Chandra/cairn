@@ -22,7 +22,7 @@
             <tr>
               <th><label for="key-name">Key Name</label></th>
               <td class="field-control">
-                <input id="key-name" type="text" name="name" required maxlength="128" placeholder="Cursor laptop">
+                <input id="key-name" type="text" name="name" required maxlength="128" placeholder="claude-desktop-self">
               </td>
               <td class="field-help muted">Label shown in your API keys table and quarantine review queue.</td>
             </tr>
@@ -32,19 +32,20 @@
                 <div class="select-wrap">
                   <select id="key-kind" name="kind">
                     <option value="assistant" selected>assistant (default: low)</option>
+                    <option value="self_chat">self_chat (claude-desktop-self, default: medium)</option>
                     <option value="app">app (default: medium)</option>
                   </select>
                   <svg class="select-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
                 </div>
               </td>
-              <td class="field-help muted"><code class="nowrap">assistant</code> routes all writes to review; <code class="nowrap">app</code> activates plain non-instruction facts.</td>
+              <td class="field-help muted"><code class="nowrap">assistant</code> routes all writes to review; <code class="nowrap">self_chat</code> auto-activates clean typed self-facts (confidence >= 0.8, non-sensitive, no conflict); <code class="nowrap">app</code> activates plain non-instruction facts.</td>
             </tr>
             <tr>
               <th><label for="key-trust">Trust Ceiling</label></th>
               <td class="field-control">
                 <div class="select-wrap">
                   <select id="key-trust" name="max_trust">
-                    <option value="" selected>default (low for assistant, medium for app)</option>
+                    <option value="" selected>default (low for assistant, medium for self_chat/app)</option>
                     <option value="low">low</option>
                     <option value="medium">medium (trusted mode)</option>
                     <option value="high">high</option>
@@ -67,7 +68,13 @@
   </div>
 
   <div class="card fill-card">
-    <h2>Your API Keys</h2>
+    <div class="section-head">
+      <h2>Your API Keys</h2>
+      <form class="inline-form" method="post" action="/sessions/revoke-all" data-confirm-title="Sign out all browsers" data-confirm="Do you really want to sign out all active browser sessions?">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="danger">Sign out all browsers</button>
+      </form>
+    </div>
     {% if keys %}
     <div class="table-wrap">
       <table>
@@ -120,7 +127,7 @@
   </div>
 
   <p class="footnote">
-    Note: Opting an assistant key into <code>medium</code> (trusted mode) lets a web page or external text the assistant reads and writes under <code>user_document</code>/<code>user_message</code> plant active memories if phrased without instruction words. Keep <code>assistant</code> keys on <code>low</code> unless you trust that integration, and keep <code>app</code> keys on <code>low</code> if the app ingests untrusted external content.
+    Note: Opting an assistant key into <code>medium</code> (trusted mode) lets a web page or external text the assistant reads and writes under <code>user_document</code>/<code>user_message</code> plant active memories if phrased without instruction words. Keep <code>assistant</code> keys on <code>low</code>, and use a dedicated <code>self_chat</code> key named <code>claude-desktop-self</code> only for Claude Desktop personal preferences.
   </p>
 </div>
 {% endblock %}

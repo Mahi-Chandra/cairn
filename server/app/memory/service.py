@@ -11,18 +11,21 @@ from sqlalchemy import CursorResult, delete, func, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.auth.keys import Principal, create_api_key
-from app.config import get_settings
+from app.config import get_provider_health_names, get_settings
 from app.errors import ForbiddenByTrustError, InvalidRequestError, NotFoundError
 from app.memory.pipeline import (
     acquire_container_lock,
+    enqueue_ingest_job,
     find_supersession_candidates,
     ingest_memories,
     resolve_and_store_active_fact,
 )
 from app.memory.policy import (
     TRUST_ORDER,
+    ClientSource,
     KeyKind,
     MemoryStatus,
+    OriginType,
     SourceType,
     TrustLevel,
     can_key_forget,
@@ -31,10 +34,15 @@ from app.memory.schemas import (
     CONTAINER_TAG_RE,
     DEFAULT_LIST_LIMIT,
     DEFAULT_SEARCH_LIMIT,
+    MAX_FACT_CHARS,
     MAX_LIST_LIMIT,
     PROFILE_DYNAMIC_DAYS,
     PROFILE_ITEM_LIMIT,
     AddMemoryResult,
+    IngestBatchAcceptedResult,
+    IngestJobAcceptedResult,
+    IngestJobStatusResult,
+    IngestRequest,
     MemoryDetailResult,
     MemoryEventItem,
     MemoryListItem,
@@ -44,8 +52,17 @@ from app.memory.schemas import (
     SearchResult,
 )
 from app.memory.search import search_memories as _search_memories
-from app.models import KEY_KINDS, MEMORY_STATUSES, ApiKey, Memory, MemoryEvent, RawInput
-from app.providers.base import FactKind, LLMProvider
+from app.models import (
+    FACT_ATTRIBUTES,
+    KEY_KINDS,
+    MEMORY_STATUSES,
+    ApiKey,
+    Memory,
+    MemoryEvent,
+    RawInput,
+    User,
+)
+from app.providers.base import FactAttribute, FactKind, LLMProvider
 
 
 def add_memories(
@@ -56,6 +73,11 @@ def add_memories(
     content: str,
     source: SourceType,
     container_tag: str = "default",
+    origin: OriginType = "typed_by_user",
+    client_source: ClientSource = "other",
+    conversation_id: str | None = None,
+    message_id: str | None = None,
+    explicit_intent: bool = False,
 ) -> AddMemoryResult:
     """Ingest raw text for the authenticated principal and return created/quarantined items."""
     return ingest_memories(
@@ -65,6 +87,89 @@ def add_memories(
         content=content,
         source=source,
         container_tag=container_tag,
+        origin=origin,
+        client_source=client_source,
+        conversation_id=conversation_id,
+        message_id=message_id,
+        explicit_intent=explicit_intent,
+    )
+
+
+def enqueue_ingest(
+    db: Session,
+    *,
+    principal: Principal,
+    text_value: str,
+    origin: OriginType = "typed_by_user",
+    client_source: ClientSource = "other",
+    conversation_id: str | None = None,
+    message_id: str | None = None,
+    source_key: str | None = None,
+    container_tag: str = "default",
+    explicit_intent: bool = False,
+    now: datetime | None = None,
+) -> IngestJobAcceptedResult:
+    """Validate and enqueue an async extraction job for raw message text (Section 6.4, 6.5)."""
+    return enqueue_ingest_job(
+        db,
+        principal=principal,
+        text_value=text_value,
+        origin=origin,
+        client_source=client_source,
+        conversation_id=conversation_id,
+        message_id=message_id,
+        source_key=source_key,
+        container_tag=container_tag,
+        explicit_intent=explicit_intent,
+        now=now,
+    )
+
+
+def enqueue_ingest_batch(
+    db: Session,
+    *,
+    principal: Principal,
+    items: list[IngestRequest],
+) -> IngestBatchAcceptedResult:
+    """Enqueue up to 20 async extraction jobs in sequence for export backfill."""
+    jobs = [
+        enqueue_ingest_job(
+            db,
+            principal=principal,
+            text_value=item.text,
+            origin=item.origin,
+            client_source=item.source,
+            conversation_id=item.conversation_id,
+            message_id=item.message_id,
+            source_key=item.source_key,
+            container_tag=item.container_tag,
+            explicit_intent=item.explicit_intent,
+        )
+        for item in items
+    ]
+    return IngestBatchAcceptedResult(jobs=jobs)
+
+
+def get_ingest_job_status(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    job_id: uuid.UUID,
+) -> IngestJobStatusResult:
+    """Return user-scoped async ingest job status without leaking raw or fact text (T10, T11)."""
+    row = db.execute(
+        select(RawInput).where(RawInput.id == job_id, RawInput.user_id == user_id)
+    ).scalar_one_or_none()
+    if row is None:
+        raise NotFoundError("Ingest job not found.")
+    return IngestJobStatusResult(
+        job_id=row.id,
+        status=row.status,
+        attempts=row.attempts,
+        last_error=row.last_error,
+        created_at=row.created_at,
+        processed_at=row.processed_at,
+        counts=row.extraction_counts,
     )
 
 
@@ -183,7 +288,10 @@ def _to_profile_item(row: Memory) -> ProfileMemoryItem:
         id=row.id,
         fact=row.fact,
         kind=cast(FactKind, row.kind),
+        attribute=cast(FactAttribute, row.attribute),
         source=cast(SourceType, row.source),
+        client_source=cast(ClientSource, row.client_source),
+        conversation_id=row.conversation_id,
         trust=cast(TrustLevel, row.effective_trust),
         status=cast(MemoryStatus, row.status),
         is_instruction=row.is_instruction,
@@ -215,9 +323,10 @@ def get_profile(
         Memory.container_tag == container_tag,
         Memory.status == "active",
     )
+    static_kinds = ("stable", "fact", "preference", "decision", "project", "goal")
     static_stmt = (
         select(Memory)
-        .where(*base_filters, Memory.kind == "stable")
+        .where(*base_filters, Memory.kind.in_(static_kinds))
         .order_by(Memory.created_at.desc(), Memory.id.desc())
         .limit(PROFILE_ITEM_LIMIT)
     )
@@ -241,7 +350,13 @@ def _to_memory_list_item(row: Memory) -> MemoryListItem:
         id=row.id,
         fact=row.fact,
         kind=cast(FactKind, row.kind),
+        attribute=cast(FactAttribute, row.attribute),
+        subject=row.subject,
+        confidence=row.confidence,
+        sensitive=row.sensitive,
         source=cast(SourceType, row.source),
+        client_source=cast(ClientSource, row.client_source),
+        conversation_id=row.conversation_id,
         trust=cast(TrustLevel, row.effective_trust),
         status=cast(MemoryStatus, row.status),
         unverified=(row.status == "quarantined"),
@@ -404,7 +519,12 @@ class ReviewQueueItem:
     fact: str
     container_tag: str
     kind: FactKind
+    attribute: FactAttribute
+    confidence: float
+    sensitive: bool
     source: SourceType
+    client_source: ClientSource
+    conversation_id: str | None
     trust: TrustLevel
     is_instruction: bool
     created_at: datetime
@@ -412,6 +532,47 @@ class ReviewQueueItem:
     created_by_key_id: uuid.UUID | None
     created_by_key_name: str | None = None
     similar_active_facts: list[SimilarActiveMemoryView] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReviewBatchGroup:
+    """Quarantined items grouped by client source and conversation for batch review."""
+
+    client_source: ClientSource
+    conversation_id: str | None
+    group_label: str
+    total_count: int
+    items: list[ReviewQueueItem]
+
+
+@dataclass(frozen=True)
+class SupersededHistoryEntry:
+    """Prior superseded fact replaced by a currently active memory."""
+
+    id: uuid.UUID
+    fact: str
+    superseded_at: datetime
+
+
+@dataclass(frozen=True)
+class ActivitySummary:
+    """Console activity metrics and active provider names (no keys/secrets)."""
+
+    last_capture_at: datetime | None
+    captured_this_week: int
+    pending_review_count: int
+    active_count: int
+    llm_provider: str
+    embeddings_provider: str
+
+
+@dataclass(frozen=True)
+class AboutPageData:
+    """Data for the 'What Cairn knows about you' console page."""
+
+    grouped_memories: list[tuple[str, list[MemoryListItem]]]
+    history_by_memory_id: dict[uuid.UUID, list[SupersededHistoryEntry]]
+    summary: ActivitySummary
 
 
 @dataclass(frozen=True)
@@ -579,6 +740,8 @@ def list_review_queue(
             user_id=user_id,
             container_tag=row.container_tag,
             embedding=[float(val) for val in row.embedding],
+            subject=row.subject,
+            attribute=cast(FactAttribute, row.attribute),
             exclude_memory_id=row.id,
         )
         similar_views = [
@@ -596,7 +759,12 @@ def list_review_queue(
                 fact=row.fact,
                 container_tag=row.container_tag,
                 kind=cast(FactKind, row.kind),
+                attribute=cast(FactAttribute, row.attribute),
+                confidence=row.confidence,
+                sensitive=row.sensitive,
                 source=cast(SourceType, row.source),
+                client_source=cast(ClientSource, row.client_source),
+                conversation_id=row.conversation_id,
                 trust=cast(TrustLevel, row.effective_trust),
                 is_instruction=row.is_instruction,
                 created_at=row.created_at,
@@ -611,6 +779,31 @@ def list_review_queue(
             )
         )
     return ReviewQueuePage(items=items, next_cursor=next_cursor)
+
+
+def group_review_items(items: list[ReviewQueueItem]) -> list[ReviewBatchGroup]:
+    """Group quarantined review items by (client_source, conversation_id) preserving order."""
+    grouped: dict[tuple[ClientSource, str | None], list[ReviewQueueItem]] = {}
+    for item in items:
+        key = (item.client_source, item.conversation_id)
+        grouped.setdefault(key, []).append(item)
+
+    groups: list[ReviewBatchGroup] = []
+    for (client_source, conversation_id), bucket in grouped.items():
+        if conversation_id:
+            label = f"{client_source} - conversation {conversation_id}"
+        else:
+            label = f"{client_source} - unlinked"
+        groups.append(
+            ReviewBatchGroup(
+                client_source=client_source,
+                conversation_id=conversation_id,
+                group_label=label,
+                total_count=len(bucket),
+                items=bucket,
+            )
+        )
+    return groups
 
 
 def approve_memory(
@@ -646,8 +839,15 @@ def approve_memory(
             container_tag=mem.container_tag,
             fact=mem.fact,
             kind=cast(FactKind, mem.kind),
+            attribute=cast(FactAttribute, mem.attribute),
+            subject=mem.subject,
+            confidence=mem.confidence,
+            sensitive=mem.sensitive,
             embedding=[float(val) for val in mem.embedding],
             source=cast(SourceType, mem.source),
+            client_source=cast(ClientSource, mem.client_source),
+            conversation_id=mem.conversation_id,
+            message_id=mem.message_id,
             declared_trust=cast(TrustLevel, mem.declared_trust),
             effective_trust=cast(TrustLevel, mem.effective_trust),
             is_instruction=mem.is_instruction,
@@ -663,6 +863,35 @@ def approve_memory(
         db.rollback()
         raise
     return "duplicate" if outcome == "duplicate" else "active"
+
+
+def approve_review_batch(
+    db: Session,
+    *,
+    provider: LLMProvider,
+    user_id: uuid.UUID,
+    client_source: str,
+    conversation_id: str | None = None,
+    limit: int = 100,
+) -> int:
+    """Approve quarantined memories belonging to one import/client batch (T7, S4)."""
+    stmt = select(Memory.id).where(
+        Memory.user_id == user_id,
+        Memory.status == "quarantined",
+        Memory.client_source == client_source,
+    )
+    if conversation_id is not None and conversation_id.strip():
+        stmt = stmt.where(Memory.conversation_id == conversation_id.strip())
+    else:
+        stmt = stmt.where(Memory.conversation_id.is_(None))
+    target_ids = list(
+        db.execute(stmt.order_by(Memory.created_at.asc(), Memory.id.asc()).limit(limit)).scalars()
+    )
+    approved_count = 0
+    for mem_id in target_ids:
+        approve_memory(db, provider=provider, user_id=user_id, memory_id=mem_id)
+        approved_count += 1
+    return approved_count
 
 
 def reject_memory(
@@ -937,3 +1166,175 @@ def purge_expired_raw_inputs(
     )
     db.commit()
     return int(result.rowcount or 0) if isinstance(result, CursorResult) else 0
+
+
+def get_activity_summary(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    now: datetime | None = None,
+) -> ActivitySummary:
+    """Return user-scoped capture counts, pending review count, and provider names (T10, T11)."""
+    current_time = now if now is not None else datetime.now(UTC)
+    week_ago = current_time - timedelta(days=7)
+
+    last_capture_at = db.execute(
+        select(func.max(Memory.created_at)).where(Memory.user_id == user_id)
+    ).scalar_one_or_none()
+    if last_capture_at is None:
+        last_capture_at = db.execute(
+            select(func.max(RawInput.created_at)).where(RawInput.user_id == user_id)
+        ).scalar_one_or_none()
+
+    captured_this_week = int(
+        db.execute(
+            select(func.count(Memory.id)).where(
+                Memory.user_id == user_id,
+                Memory.created_at >= week_ago,
+            )
+        ).scalar_one()
+    )
+    pending_review_count = int(
+        db.execute(
+            select(func.count(Memory.id)).where(
+                Memory.user_id == user_id,
+                Memory.status == "quarantined",
+            )
+        ).scalar_one()
+    )
+    active_count = int(
+        db.execute(
+            select(func.count(Memory.id)).where(
+                Memory.user_id == user_id,
+                Memory.status == "active",
+            )
+        ).scalar_one()
+    )
+    provider_names = get_provider_health_names(get_settings())
+    return ActivitySummary(
+        last_capture_at=last_capture_at,
+        captured_this_week=captured_this_week,
+        pending_review_count=pending_review_count,
+        active_count=active_count,
+        llm_provider=provider_names["llm"],
+        embeddings_provider=provider_names["embeddings"],
+    )
+
+
+def get_supersession_history_for_memories(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    memory_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, list[SupersededHistoryEntry]]:
+    """Return prior superseded facts grouped by the active memory ID that replaced them (T11)."""
+    if not memory_ids:
+        return {}
+    rows = list(
+        db.execute(
+            select(Memory)
+            .where(
+                Memory.user_id == user_id,
+                Memory.status == "superseded",
+                Memory.superseded_by.in_(memory_ids),
+            )
+            .order_by(Memory.updated_at.desc(), Memory.id.desc())
+        )
+        .scalars()
+        .all()
+    )
+    history: dict[uuid.UUID, list[SupersededHistoryEntry]] = {}
+    for row in rows:
+        if row.superseded_by is None:
+            continue
+        history.setdefault(row.superseded_by, []).append(
+            SupersededHistoryEntry(
+                id=row.id,
+                fact=row.fact,
+                superseded_at=row.updated_at,
+            )
+        )
+    return history
+
+
+def get_console_about_summary(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    now: datetime | None = None,
+) -> AboutPageData:
+    """Return active memories grouped by attribute, supersession history, and activity summary."""
+    rows = list(
+        db.execute(
+            select(Memory)
+            .where(Memory.user_id == user_id, Memory.status == "active")
+            .order_by(Memory.updated_at.desc(), Memory.id.desc())
+            .limit(200)
+        )
+        .scalars()
+        .all()
+    )
+    by_attr: dict[str, list[MemoryListItem]] = {}
+    for row in rows:
+        by_attr.setdefault(row.attribute, []).append(_to_memory_list_item(row))
+
+    ordered_groups: list[tuple[str, list[MemoryListItem]]] = []
+    for attr in FACT_ATTRIBUTES:
+        items = by_attr.get(attr)
+        if items:
+            ordered_groups.append((attr, items))
+
+    history = get_supersession_history_for_memories(
+        db,
+        user_id=user_id,
+        memory_ids=[row.id for row in rows],
+    )
+    summary = get_activity_summary(db, user_id=user_id, now=now)
+    return AboutPageData(
+        grouped_memories=ordered_groups,
+        history_by_memory_id=history,
+        summary=summary,
+    )
+
+
+def edit_console_memory(
+    db: Session,
+    *,
+    provider: LLMProvider,
+    user_id: uuid.UUID,
+    memory_id: uuid.UUID,
+    fact_text: str,
+) -> Memory:
+    """Edit a user-owned memory's fact text in the console and re-embed it (T10, T11)."""
+    cleaned = fact_text.strip()
+    if not cleaned or len(cleaned) > MAX_FACT_CHARS:
+        raise InvalidRequestError(f"Fact must be between 1 and {MAX_FACT_CHARS} characters.")
+    mem = _load_user_memory(db, user_id=user_id, memory_id=memory_id)
+    embeddings = provider.embed([cleaned], task="search_document")
+    if not embeddings:
+        raise InvalidRequestError("Failed to compute embedding for edited memory.")
+    mem.fact = cleaned
+    mem.embedding = embeddings[0]
+    mem.updated_at = datetime.now(UTC)
+    db.add(
+        MemoryEvent(
+            user_id=user_id,
+            memory_id=mem.id,
+            event="approved",
+            actor=f"user:{user_id}",
+            detail={"action": "edited"},
+        )
+    )
+    db.commit()
+    db.refresh(mem)
+    return mem
+
+
+def revoke_all_user_sessions(db: Session, *, user_id: uuid.UUID) -> int:
+    """Bump User.session_version so all existing cairn_session cookies invalidate immediately."""
+    user = db.get(User, user_id)
+    if user is None:
+        raise NotFoundError("User not found.")
+    user.session_version += 1
+    db.commit()
+    return user.session_version

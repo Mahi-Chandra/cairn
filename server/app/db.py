@@ -86,6 +86,33 @@ def verify_pgvector_version(engine: Engine) -> str:
     return installed_str
 
 
+def verify_embedding_schema_dim(engine: Engine, expected_dim: int) -> None:
+    """Verify the memories.embedding PostgreSQL column matches expected_dim when table exists."""
+    with engine.connect() as conn:
+        col_type = conn.execute(
+            text(
+                """
+                SELECT format_type(a.atttypid, a.atttypmod)
+                FROM pg_attribute a
+                JOIN pg_class c ON a.attrelid = c.oid
+                JOIN pg_namespace n ON c.relnamespace = n.oid
+                WHERE n.nspname = current_schema()
+                  AND c.relname = 'memories'
+                  AND a.attname = 'embedding'
+                  AND NOT a.attisdropped
+                """
+            )
+        ).scalar_one_or_none()
+    if col_type is None:
+        return
+    expected_type = f"vector({expected_dim})"
+    if str(col_type) != expected_type:
+        raise RuntimeError(
+            f"Database column memories.embedding has type {col_type!r}, "
+            f"expected {expected_type!r}. Run Alembic migrations before starting the server."
+        )
+
+
 @lru_cache
 def get_engine() -> Engine:
     """Return the cached application SQLAlchemy Engine."""

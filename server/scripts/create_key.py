@@ -52,7 +52,9 @@ def seed_dev_api_key(
 ) -> tuple[uuid.UUID, str, str]:
     """Find or create a dev user by email, mint one API key, commit, and return (user_id, prefix, raw_key)."""
     resolved_max_trust: TrustLevel = (
-        max_trust if max_trust is not None else ("medium" if kind == "app" else "low")
+        max_trust
+        if max_trust is not None
+        else ("medium" if kind in ("app", "self_chat") else "low")
     )
     db = get_session_factory()()
     try:

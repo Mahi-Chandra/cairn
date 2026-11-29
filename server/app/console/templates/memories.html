@@ -51,8 +51,8 @@
         <thead>
           <tr>
             <th>Fact</th>
-            <th>Kind</th>
-            <th>Source</th>
+            <th>Kind / Attribute</th>
+            <th>Source / Client</th>
             <th>Trust</th>
             <th>Status</th>
             <th>Corroborations</th>
@@ -63,14 +63,31 @@
         <tbody>
           {% for mem in memories %}
           <tr>
-            <td class="fact-cell">{{ mem.fact }}</td>
-            <td><span class="badge">{{ mem.kind }}</span></td>
-            <td><span class="badge">{{ mem.source }}</span></td>
+            <td class="fact-cell">
+              <div>{{ mem.fact }}</div>
+              {% set prior = history_by_memory_id.get(mem.id, []) %}
+              {% if prior %}
+              <div class="muted">
+                {% for old in prior %}
+                <div>Replaced ({{ old.superseded_at.strftime("%Y-%m-%d") }}): {{ old.fact }}</div>
+                {% endfor %}
+              </div>
+              {% endif %}
+            </td>
+            <td>
+              <span class="badge">{{ mem.kind }}</span>
+              <span class="badge">{{ mem.attribute }}</span>
+            </td>
+            <td>
+              <span class="badge">{{ mem.source }}</span>
+              <span class="badge">{{ mem.client_source }}</span>
+            </td>
             <td><span class="badge">{{ mem.trust }}</span></td>
             <td>
               <span class="badge">{{ mem.status }}</span>
               {% if mem.unverified %}<span class="badge">UNVERIFIED</span>{% endif %}
               {% if mem.is_instruction %}<span class="badge">instruction_like</span>{% endif %}
+              {% if mem.sensitive %}<span class="badge">sensitive</span>{% endif %}
             </td>
             <td class="nowrap">{{ mem.corroboration_count }}</td>
             <td class="nowrap muted">{{ mem.created_at.strftime("%Y-%m-%d %H:%M UTC") }}</td>
