@@ -107,11 +107,16 @@ python scripts/import_claude_export.py /path/to/claude-export.zip \
 
 ## Deploying to Render (Anthropic + Voyage AI)
 
+Configure your Render web service with:
+
+- **Build Command:** `cd server && uv sync --locked`
+- **Start Command:** `cd server && uv run alembic upgrade head && uv run uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+
 Set these environment variables in the Render dashboard under your Cairn service (never commit secrets to the repo):
 
 ```text
 ENV=prod
-BASE_URL=https://your-service.onrender.com
+BASE_URL=https://cairn-814t.onrender.com
 DATABASE_URL=<Render Postgres URL>
 SESSION_SECRET=<random >= 32 chars>
 GOOGLE_CLIENT_ID=<Google OAuth client ID>
@@ -129,7 +134,7 @@ EMBEDDING_MODEL=voyage-3-lite
 EMBEDDING_DIM=512
 ```
 
-Before deploying schema `0002` against an existing database, run `alembic upgrade head` (and `uv run python -m scripts.reembed_memories` if existing 768-dim rows were present).
+If upgrading an existing Render database that had 768-dim memories, also run `cd server && uv run python -m scripts.reembed_memories` once after `alembic upgrade head` so existing memories are re-embedded at 512 dims with Voyage.
 
 ---
 

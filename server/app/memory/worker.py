@@ -128,7 +128,7 @@ def process_next_job(
         refreshed = db.get(RawInput, job.id)
         if refreshed is not None:
             refreshed.status = "completed"
-            refreshed.processed_at = datetime.now(UTC)
+            refreshed.processed_at = current_time
             refreshed.last_error = None
             refreshed.extraction_counts = result.counts.model_dump()
             db.commit()
@@ -142,7 +142,7 @@ def process_next_job(
                 db,
                 raw_input=refreshed,
                 error_name=error_name,
-                now=datetime.now(UTC),
+                now=current_time,
             )
     return True
 

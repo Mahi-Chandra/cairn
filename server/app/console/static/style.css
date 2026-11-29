@@ -599,3 +599,16 @@ button.danger:hover {
 .section-head h2 {
   margin-bottom: 0;
 }
+
+.batch-group {
+  border-top: 1px solid var(--border);
+  padding-top: 0.85rem;
+  margin-top: 0.85rem;
+}
+
+.batch-group ul {
+  margin: 0.45rem 0 0;
+  padding-left: 1.25rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
