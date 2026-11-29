@@ -6,6 +6,14 @@ Cairn **reduces** memory poisoning through defense in depth: new assistant API k
 
 ---
 
+## Visual Preview
+
+![How Cairn works — capture, quarantine, recall](docs/images/how-it-works.png)
+
+![Cairn landing page — own what your AI remembers](docs/images/landing-cta.png)
+
+---
+
 ## Use Online (No Setup Required)
 
 You do **not** need to clone the repo or install Docker/Python to use Cairn with your AI tools. Use the hosted instance at **[https://cairn-814t.onrender.com](https://cairn-814t.onrender.com)**.
@@ -26,6 +34,8 @@ You do **not** need to clone the repo or install Docker/Python to use Cairn with
    - **Review Queue** (`/review`): approve or reject quarantined items before they enter search.
    - **Memories** (`/memories`): filter active/quarantined/superseded/rejected facts, restore superseded items, or forget them.
    - **Raw Inputs** (`/raw-inputs`): inspect stored inputs and purge expired unreferenced rows.
+
+![Create API Key table in Cairn Console](docs/images/create-api-key.png)
 
 ### 2. Connect Your AI Assistant or App
 
