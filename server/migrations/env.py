@@ -19,6 +19,10 @@ def get_database_url() -> str:
     """Resolve the database URL from DATABASE_URL env var or alembic.ini."""
     env_url = os.environ.get("DATABASE_URL")
     if env_url:
+        if env_url.startswith("postgres://"):
+            return "postgresql+psycopg://" + env_url[len("postgres://") :]
+        if env_url.startswith("postgresql://"):
+            return "postgresql+psycopg://" + env_url[len("postgresql://") :]
         return env_url
     ini_url = config.get_main_option("sqlalchemy.url")
     if ini_url is None:

@@ -736,6 +736,7 @@ def enqueue_ingest_job(
                 status=initial_job_status,
                 attempts=0,
                 next_attempt_at=current_time,
+                created_at=current_time,
                 key_id=principal.key_id,
             )
             .on_conflict_do_nothing(
@@ -780,6 +781,7 @@ def enqueue_ingest_job(
         status=initial_job_status,
         attempts=0,
         next_attempt_at=current_time,
+        created_at=current_time,
         key_id=principal.key_id,
     )
     db.add(raw_row)

@@ -4,7 +4,7 @@ from functools import lru_cache
 from typing import Literal, Self
 from urllib.parse import urlparse
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 EXPECTED_EMBED_DIM = 512
@@ -68,6 +68,16 @@ class Settings(BaseSettings):
     MAX_QUARANTINED_PER_KEY: int = Field(default=100, ge=1)
     ENABLE_INGEST_WORKER: bool = True
     INGEST_WORKER_POLL_SECONDS: float = Field(default=1.0, gt=0.0)
+
+    @field_validator("DATABASE_URL")
+    @classmethod
+    def normalize_database_driver(cls, value: str) -> str:
+        """Ensure postgres:// or postgresql:// URLs use the installed psycopg v3 driver."""
+        if value.startswith("postgres://"):
+            return "postgresql+psycopg://" + value[len("postgres://") :]
+        if value.startswith("postgresql://"):
+            return "postgresql+psycopg://" + value[len("postgresql://") :]
+        return value
 
     @model_validator(mode="after")
     def reject_placeholder_secret_in_prod(self) -> Self:
